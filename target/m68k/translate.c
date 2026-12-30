@@ -364,6 +364,19 @@ static inline TCGv gen_load(DisasContext *s, int opsize, TCGv addr,
         tcg_gen_qemu_ld_tl(tmp, addr, index,
                            opsize | (sign ? MO_SIGN : 0) | MO_TE |
                            m68k_data_alignment(s, opsize, false));
+#ifdef CONFIG_ALPHASMART
+        if (alpha_hooks & ALPHA_READ) {
+            update_cc_op(s);
+            gen_helper_alpha_access(tmp, tcg_env,
+                                    tcg_constant_i32(s->base.pc_next),
+                                    addr, tmp, tcg_constant_i32(1 << opsize));
+            if (sign && opsize == OS_BYTE) {
+                tcg_gen_ext8s_i32(tmp, tmp);
+            } else if (sign && opsize == OS_WORD) {
+                tcg_gen_ext16s_i32(tmp, tmp);
+            }
+        }
+#endif
         break;
     default:
         g_assert_not_reached();
@@ -379,6 +392,19 @@ static inline void gen_store(DisasContext *s, int opsize, TCGv addr, TCGv val,
     case OS_BYTE:
     case OS_WORD:
     case OS_LONG:
+#ifdef CONFIG_ALPHASMART
+        if (alpha_hooks & ALPHA_WRITE) {
+            TCGv data = tcg_temp_new();
+
+            update_cc_op(s);
+            gen_helper_alpha_access(data, tcg_env,
+                                    tcg_constant_i32(s->base.pc_next),
+                                    addr, val,
+                                    tcg_constant_i32(ALPHA_STORE |
+                                                     (1 << opsize)));
+            val = data;
+        }
+#endif
         tcg_gen_qemu_st_tl(val, addr, index, opsize | MO_TE |
                            m68k_data_alignment(s, opsize, true));
         break;
@@ -2154,14 +2180,14 @@ DISAS_INSN(movep)
     if (insn & 0x80) {
         for ( ; i > 0 ; i--) {
             tcg_gen_shri_i32(dbuf, reg, (i - 1) * 8);
-            tcg_gen_qemu_st_i32(dbuf, abuf, IS_USER(s), MO_UB);
+            gen_store(s, OS_BYTE, abuf, dbuf, IS_USER(s));
             if (i > 1) {
                 tcg_gen_addi_i32(abuf, abuf, 2);
             }
         }
     } else {
         for ( ; i > 0 ; i--) {
-            tcg_gen_qemu_ld_tl(dbuf, abuf, IS_USER(s), MO_UB);
+            dbuf = gen_load(s, OS_BYTE, abuf, false, IS_USER(s));
             tcg_gen_deposit_i32(reg, reg, dbuf, (i - 1) * 8, 8);
             if (i > 1) {
                 tcg_gen_addi_i32(abuf, abuf, 2);
@@ -6267,6 +6293,11 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     if (dc->ss_active) {
         dc->base.max_insns = 1;
     }
+#ifdef CONFIG_ALPHASMART
+    if (alpha_hooks & ALPHA_WATCH) {
+        dc->base.max_insns = 1;
+    }
+#endif
 }
 
 static void m68k_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -6310,6 +6341,12 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 #endif
     insn = read_im16(env, dc);
     dc->insn = insn;
+#ifdef CONFIG_ALPHASMART
+    if (alpha_has_point(dcbase->pc_next)) {
+        update_cc_op(dc);
+        gen_helper_alpha_point(tcg_env, tcg_constant_i32(dcbase->pc_next));
+    }
+#endif
 
     opcode_table[insn](env, dc, insn);
     do_writebacks(dc);

@@ -35,6 +35,7 @@ static bool direct_flash;
 static MemoryRegion flash_data;
 static TCGCPUOps board_tcg;
 AlphaMode alpha_mode;
+unsigned alpha_hooks;
 static unsigned pending_cycles;
 static unsigned poll_cycles;
 static bool poll_requested;
@@ -86,6 +87,85 @@ void HELPER(alpha_block)(CPUM68KState *env, void *opaque)
     last_end = tb->pc + tb->size;
     pending_cycles += tb->size * 3 + 4;
     blocks++;
+}
+
+/* Hooks are installed only by the private, single-CPU Lua runner. */
+void HELPER(alpha_point)(CPUM68KState *env, uint32_t pc)
+{
+    if (alpha_visit(pc)) {
+        CPUState *cs = env_cpu(env);
+
+        /* Discount the unexecuted tail, including the stopped opcode. */
+        if (pc <= last_end && (last_end - pc) * 3 <= pending_cycles) {
+            pending_cycles -= (last_end - pc) * 3;
+        }
+        env->pc = pc;
+        cs->exception_index = EXCP_INTERRUPT;
+        cpu_loop_exit(cs);
+    }
+}
+
+uint32_t HELPER(alpha_access)(CPUM68KState *env, uint32_t pc, uint32_t addr,
+                              uint32_t value, uint32_t op)
+{
+    uint32_t result;
+
+    /* An odd word or long faults before reaching the write bus. */
+    if ((op & ALPHA_STORE) && (addr & 1) && (op & ALPHA_SIZE) > 1) {
+        return value;
+    }
+    result = alpha_bus(pc, addr, value, op);
+
+    if (alpha_interrupted()) {
+        cpu_exit(env_cpu(env));
+    }
+    return result;
+}
+
+uint32_t alpha_register(unsigned reg, bool write, uint32_t value)
+{
+    CPUM68KState *env = &processor->env;
+    uint32_t *slot;
+
+    if (reg == ALPHA_SR) {
+        if (write) {
+            cpu_m68k_set_sr(env, value);
+        }
+        return env->sr | cpu_m68k_get_ccr(env);
+    }
+    if (reg == ALPHA_PC) {
+        slot = &env->pc;
+        if (write) {
+            CPU(processor)->halted = false;
+        }
+    } else {
+        g_assert(reg < 16);
+        slot = reg < 8 ? &env->dregs[reg] : &env->aregs[reg - 8];
+    }
+    if (write) {
+        *slot = value;
+    }
+    return *slot;
+}
+
+void alpha_flush(void)
+{
+    tb_flush__exclusive_or_serial();
+}
+
+void alpha_invalidate(uint32_t addr, unsigned bytes)
+{
+    MemoryRegion *region = &ram;
+    ram_addr_t start;
+
+    if (addr >= FLASH_BASE) {
+        addr -= FLASH_BASE;
+        region = &flash;
+    }
+    if (addr < memory_region_size(region) && bytes) {
+        start = memory_region_get_ram_addr(region) + addr;
+        tb_invalidate_phys_range(CPU(processor), start, start + bytes - 1);
+    }
 }
 
 static void request_poll(void)
@@ -194,13 +274,22 @@ void alpha_flash_mode(bool direct, const uint8_t *image)
     }
 }
 
-uint8_t *alpha_reset(const uint8_t *data, const uint8_t *image)
+uint8_t *alpha_reset(const uint8_t *data, unsigned ram_size,
+                     const uint8_t *image, unsigned flash_size)
 {
     CPUState *cs = CPU(processor);
 
     cpu_reset(cs);
     tb_flush__exclusive_or_serial();
-    memcpy(memory_region_get_ram_ptr(&ram), data, memory_region_size(&ram));
+    /* Lua chooses AS3000, early Neo or Neo at board.load time. */
+    memory_region_transaction_begin();
+    memory_region_set_size(&ram, ram_size);
+    memory_region_set_size(&flash, flash_size);
+    memory_region_set_size(&flash_data, flash_size);
+    memory_region_transaction_commit();
+    if (memory_region_get_ram_ptr(&ram) != data) {
+        memcpy(memory_region_get_ram_ptr(&ram), data, ram_size);
+    }
     memcpy(memory_region_get_ram_ptr(&flash), image,
            memory_region_size(&flash));
     direct_flash = true;
@@ -326,12 +415,12 @@ static void alpha_init(MachineState *machine)
                           "alphasmart.bus", 1ULL << 32);
     memory_region_add_subregion_overlap(bus, 0, &io, -1);
     memory_region_init_ram(&ram, NULL, "alphasmart.ram",
-                           classic ? 0x40000 : 0x80000, &error_fatal);
+                           0x80000, &error_fatal);
     memory_region_add_subregion(bus, 0, &ram);
     memory_region_init_rom_device(&flash, NULL, &board_ops,
                                   (void *)(uintptr_t)FLASH_BASE,
                                   "alphasmart.flash",
-                                  classic ? 0x100000 : 0x400000, &error_fatal);
+                                  0x400000, &error_fatal);
     memory_region_add_subregion(bus, FLASH_BASE, &flash);
     memory_region_init_io(&flash_data, NULL, &board_ops,
                           (void *)(uintptr_t)FLASH_BASE, "alphasmart.data",

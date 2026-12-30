@@ -138,5 +138,7 @@ DEF_HELPER_FLAGS_1(reset, TCG_CALL_NO_RWG, void, env)
 #include CONFIG_DEVICES
 #ifdef CONFIG_ALPHASMART
 DEF_HELPER_2(alpha_block, void, env, ptr)
+DEF_HELPER_2(alpha_point, void, env, i32)
+DEF_HELPER_5(alpha_access, i32, env, i32, i32, i32, i32)
 #endif
 #endif

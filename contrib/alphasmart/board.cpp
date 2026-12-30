@@ -9,6 +9,8 @@ extern "C" {
 #include <exception>
 #include <iostream>
 #include <string_view>
+#include <string>
+#include <vector>
 
 void CheckBoard(bool classic);
 int acceptance_main(int argc, char **argv);
@@ -33,7 +35,9 @@ Machine::~Machine()
 void Machine::Start()
 {
     if (board.ram.size() != (board.classic ? 0x40000 : 0x80000) ||
-        board.flash.size() != (board.classic ? 0x100000 : 0x400000)) {
+        (board.classic ? board.flash.size() != 0x100000
+                       : board.flash.size() != 0x400000 &&
+                         board.flash.size() != 0x200000)) {
         throw std::runtime_error("Unsupported board geometry");
     }
     if (active && active != this && alpha_mode != ALPHA_COPY) {
@@ -42,7 +46,8 @@ void Machine::Start()
         old.ram = std::span(old.initialRam).first(old.ram.size());
     }
     active = this;
-    auto data = alpha_reset(board.ram.data(), board.flash.data());
+    auto data = alpha_reset(board.ram.data(), board.ram.size(),
+                            board.flash.data(), board.flash.size());
     if (alpha_mode != ALPHA_COPY) {
         board.ram = {data, board.ram.size()};
     }
@@ -89,6 +94,9 @@ void Machine::RunUntil(uint64_t end)
             board.Advance(cycles);
         } else if (alpha_halted() && board.ticks < end) {
             board.Advance(board.IdleCycles());
+        }
+        if (alpha_interrupted()) {
+            break;
         }
         if (cycles || alpha_halted() || board.ticks != before) {
             stalled = 0;
@@ -173,6 +181,46 @@ static int check_lcd_writeback()
     return 0;
 }
 
+#ifdef ALPHA_LUA
+int lua_main(int argc, char **argv);
+
+static int run_frontend(bool lua)
+{
+    const char *count = std::getenv("ALPHA_ARGC");
+    unsigned size = 0;
+
+    if (!count) {
+        return 2;
+    }
+    auto end = count + std::string_view(count).size();
+    auto result = std::from_chars(count, end, size);
+    if (result.ec != std::errc{} || result.ptr != end || size > 4096) {
+        return 2;
+    }
+    char name[] = "alphasmart";
+    std::vector<char *> args{name};
+    for (unsigned i = 0; i < size; i++) {
+        auto key = "ALPHA_ARG_" + std::to_string(i);
+        char *value = std::getenv(key.c_str());
+        if (!value) {
+            return 2;
+        }
+        args.push_back(value);
+    }
+    args.push_back(nullptr);
+    return lua ? lua_main(size + 1, args.data())
+               : acceptance_main(size + 1, args.data());
+}
+#else
+extern "C" bool alpha_has_point(uint32_t) { return false; }
+extern "C" bool alpha_visit(uint32_t) { return false; }
+extern "C" bool alpha_interrupted() { return false; }
+extern "C" uint32_t alpha_bus(uint32_t, uint32_t, uint32_t value, unsigned)
+{
+    return value;
+}
+#endif
+
 extern "C" int alpha_tests()
 {
     char *model = std::getenv("ALPHA_MODEL");
@@ -194,6 +242,14 @@ extern "C" int alpha_tests()
     if (!mode) {
         return 2;
     }
+#ifdef ALPHA_LUA
+    if (std::string_view(mode) == "--lua" && alpha_mode == ALPHA_DIRECT) {
+        return run_frontend(true);
+    }
+    if (std::string_view(mode) == "--native") {
+        return run_frontend(false);
+    }
+#endif
     if (std::string_view(mode) == "--selftest") {
         bool classic = std::string_view(model) == "as3000";
         try {

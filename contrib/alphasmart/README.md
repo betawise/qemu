@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 # AlphaSmart headless experiment
 
 This private branch builds a single-purpose system emulator for the
-AS3000 and 4 MiB Neo. The default QEMU machine set is unchanged.
+AS3000 and Neo. The default QEMU machine set is unchanged.
 The machine uses the patched QEMU m68000 CPU, exception entry, STOP
 and RTE. The existing AlphaSmart C++ board supplies the peripherals,
 firmware and session loaders, and test workloads. No Moira or Unicorn
@@ -179,3 +179,153 @@ passed all workload checks. AS3000 interrupt counts varied from 313 to
 ```sh
 --engines direct-11 direct-43 direct-256 direct-1024 --profile --trials 3
 ```
+
+## Optional Lua runner
+
+Set `LUA_SOURCE` to an absolute Lua 5.4 source directory **before** both
+build scripts. The comparison used MAME's `3rdparty/lua/src` and BetaWise
+b07fb8a. No firmware is needed for these checks inside the subshell above.
+
+```bash
+build="$work/qemu/build"
+lua="$build/alpha-lua-qemu"
+"$lua" "$native/instrumentation.lua"
+"$lua" "$tools/check.lua"
+ctest --test-dir "$work/native" -R instrumentation --output-on-failure
+python3 -B "$tools/bench.py" "$work/native/alpha-lua" \
+    "$work/native/alpha-lua-slot" "$lua"
+```
+
+The wrapper accepts the normal script and arguments. Use trusted scripts
+only. Each process runs one Lua interpreter on QEMU's sole vCPU thread.
+The optional build compiles the native binding and loopback transport
+against a private copy of the board headers. It reuses the opaque engine
+interface that the native Unicorn runner uses. The shim depends on the
+native source layout and the private m68k translator. No shared TCG
+changes or desktop dependencies are required.
+
+The Lua wrapper defaults to `ALPHA_QUANTUM=11` (132 estimated clocks).
+At 256 the FlashCards boot sequence missed the Enter dispatch. The
+non-Lua acceptance runner keeps the original 256. Neither the estimated
+clock nor the order of overlapping interrupts is a hardware reference.
+
+- PC stops occur before the listed instruction. Execution observers use
+  the executing opcode address. Read taps see opcode execution and
+  translated data reads, without prefetch or extension-word fetches.
+- Data hooks cover translated integer operands. Longwords present two
+  word callbacks. Host memory accesses bypass taps. Exception entry and
+  transfers internal to CPU helpers bypass the translated operand hooks.
+  A bus watch temporarily limits blocks to one instruction. A PC write
+  from a data tap can take effect at the next block boundary.
+- Late execution observers invalidate affected code. A new access class
+  or a callback changing code can require a complete translation flush.
+  Removing a tap disables its callback but can leave the hook installed.
+  Probe registrations belong to the interpreter, across board resets.
+- The wrapper supports AS3000, 2 MiB Neo and 4 MiB Neo media. A storage
+  reload restores flash and RAM and restarts the CPU. It does not save
+  a running CPU, devices or translated blocks.
+
+### Private workload commands
+
+Use a built BetaWise SDK, font providers and disposable test inputs.
+Run these from the workspace with the same shell variables. Run one job
+at a time. On workstations with a single-job policy also put a wrapper
+on PATH appending `-j1 JOBS=1` to nested make commands. USB requires
+loopback. The Manager check includes a disconnect, restart and readback.
+
+```bash
+(
+    export EMU=alphasmart-emu FLASHCARDS_TEST_TMPDIR="$work"
+    export BETAWISE_EMULATOR="$PWD/betawise/tests/alphasmart-emu/run"
+    cd betawise
+    for suffix in '' -slot -qemu; do
+        bin="$work/native"
+        if [[ $suffix == -qemu ]]; then bin="$build"; fi
+        export ALPHA_LUA="$bin/alpha-lua$suffix"
+        "$ALPHA_LUA" tests/lua/check.lua "$PWD/tests/lua"
+        python3 -B tests/flashcards/check-emu.py --engine coroutine \
+            --stack-mode continuous
+        python3 -B tests/filemanager/archive/check-ui.py
+        python3 -B "$native/check-usb.py" "$bin/acceptance$suffix" \
+            as3000 "$AS3000"
+        python3 -B "$native/check-usb.py" "$bin/acceptance$suffix" neo "$NEO"
+        python3 -B tests/filemanager/check-usb-applet.py
+        python3 -B tests/filemanager/check-usb-neo.py
+        python3 -B tests/filemanager/check-usb-neo.py --neo1
+    done
+)
+```
+
+Run the following from the workspace for cross-core comparisons. This
+uses BetaWise's existing fixture and verification functions, rotating
+runner order within each font configuration. The driver compares files
+and ordered redraw labels before the temporary directories close. It
+reports stack differences independently and enforces the applet's
+headroom limit on every run.
+
+```bash
+python3 -B "$tools/flashcards.py" "$PWD/betawise" \
+    "$work/native/alpha-lua" "$work/native/alpha-lua-slot" "$lua"
+```
+
+### Instrumentation results
+
+Linux x86-64, i3-1005G1, Lua 5.4.8, GCC with C++ at -O2. The Lua C
+sources used -O2 in QEMU and CMake Release (-O3) in the native builds.
+Unicorn here uses the actual m68000 slot at 7c5db941. The normal public
+enum runner also passed the Lua smoke, FlashCards and archive UI tests.
+
+Five rotating trials per row. Values are median milliseconds of process
+CPU time except for startup, which measures process wall time including
+exit. Restore is the average of ten reloads per trial, including file
+reads. The synthetic loop runs 300,000 iterations of five instructions,
+with a PC stop at the end. Each active tap must deliver exactly 300,000
+callbacks. Moira uses the native read-tap fallback for execution.
+The stack row enables monitoring with writes outside the stack range.
+
+| Workload | Moira | Unicorn | QEMU |
+| --- | ---: | ---: | ---: |
+| Empty script startup | 7.57 | 6.08 | 27.44 |
+| Restore 4 MiB flash and 512 KiB RAM | 6.07 | 6.83 | 6.98 |
+| Loop without extra probes | 66.58 | 17.08 | 5.09 |
+| Stack monitor | 71.69 | 44.52 | 9.47 |
+| Unmatched write tap | 68.24 | 43.76 | 9.06 |
+| Read callback | 109.69 | 116.49 | 43.11 |
+| Write callback | 106.40 | 120.74 | 45.06 |
+| Execution callback | 112.64 | 38.82 | 34.36 |
+
+All three engines passed 75 boot and editor frame checks and both
+30-key document replays. Both Manager transfers on each engine read
+back exactly 1,286 characters after restart. Combined AS3000 and Neo
+Manager wall times were 30.57, 29.49 and 28.34 seconds respectively
+for Moira, Unicorn and QEMU. The paced USB connection limits throughput.
+
+All three matched 301 FlashCards LCD and text files and 117 ordered
+redraw labels. Moira and QEMU used 5,606 stack bytes with every font.
+Both Unicorn selections reported 5,608 with Small and 5,606 otherwise.
+All ten File Manager archive UI cases passed. Backup and browse peaks
+were 5,708 and 3,352 on AS3000. Neo backup reached 5,724 on all three.
+Neo browse reached 4,668 on Moira and 4,656 on both JITs. These are
+observations under different instruction and interrupt schedules. No
+hardware measurement establishes which peak to expect.
+
+All nine applet USB cases per engine passed, covering writable MTP
+and writable and read-only PTP on AS3000 and both Neo generations.
+The timings below are CPU seconds. FlashCards sums the five rotated
+sessions, including launch but excluding image assembly and validation.
+Archive times sum runner processes for the ten recipes. USB times
+include the whole driver, build and host. Host load and CPU frequency
+varied. Multiple values are successive passes, not confidence intervals.
+
+| Workload | Moira | Unicorn | QEMU |
+| --- | ---: | ---: | ---: |
+| Neo FlashCards | 20.62 | 19.22 | 6.39 |
+| Archive UI, both models | 21.88 / 19.43 | 15.40 / 12.43 | 35.29 / 25.02 |
+| AS3000 applet USB | 27.99 | 23.34 | 35.36 / 28.00 |
+| Neo applet USB | 41.83 | 41.15 | 73.21 / 48.92 |
+| Early Neo applet USB | 45.84 | 36.72 | 61.06 / 48.91 |
+
+The tight loop and FlashCards favor QEMU. Neither predicts the archive
+or USB result. Retain Moira for timing-sensitive checks. A full system
+process and private translator changes add maintenance cost even when
+the public Lua interface is unchanged.
