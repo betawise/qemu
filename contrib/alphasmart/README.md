@@ -113,15 +113,16 @@ run boundaries. Cycle estimates cover active time only.
 The machine uses a subclass of the standard m68000 CPU. During flash
 commands its TLB refill sends operand accesses to a private MMIO alias
 above the guest address space. Instruction fetches still see the array.
-On return to array mode the machine refreshes the cached flash copy.
+Programming and erase update the executable mirror at chip completion.
+Returning to array mode only changes the mapping.
 
 The C++ harness runs on the sole vCPU thread. Only the most recently
 started machine can run. Starting another machine snapshots the old RAM
 view before reusing the mapping. A session restarts from RAM and flash,
 with no live CPU snapshot. Neither timing model is cycle accurate.
-Use Moira for cycle-sensitive work. This test covers selected firmware
-paths and does not validate flash programming, general device behavior,
-USB, desktop integration, migration or arbitrary QEMU run controls.
+Use Moira for cycle-sensitive work. The boot test covers selected firmware
+paths. The separate Lua checks below cover programming and applet USB.
+Desktop integration, migration and arbitrary run controls are untested.
 
 ## Local measurements
 
@@ -329,3 +330,89 @@ The tight loop and FlashCards favor QEMU. Neither predicts the archive
 or USB result. Retain Moira for timing-sensitive checks. A full system
 process and private translator changes add maintenance cost even when
 the public Lua interface is unchanged.
+
+## Archive and USB follow-up
+
+The synthetic tap loop keeps data and code on different pages. File
+Manager executes flash routines on the stack, then pushes ordinary data
+onto the same page. As long as even one translated block remains there,
+TCG checks each store for overlapping code. On Linux x86-64, samples
+taken on the vCPU thread showed page lookup, locking, dirty checks and
+translation invalidation in both archive and USB. No Lua data probes
+ran during the measured Neo writable MTP case.
+
+The old machine at 4614344787 copied 3,348,103,168 bytes across 1,549
+returns to array mode in the ten archive recipes. With changed ranges,
+Neo backup copied just 470 bytes, down from 1,031,798,784. The five Neo
+recipes still needed 29,310,388 slow store checks. The last RAM page
+alone accounted for 29,305,091. Count calls, not discarded translations.
+
+Retire translations on the top RAM page once 64 consecutive blocks have
+run elsewhere. The grace period lets short calls return without forcing
+immediate recompilation. Every live translation retains normal TCG
+coherence. This reduced top-page checks to 1,535. A disposable second
+RAM mapping for instruction fetch with byte comparisons at block entry
+took about the same CPU time (7.02 vs 6.95 user seconds for the five
+Neo drivers). It would also change how writes within a block behave.
+The retained approach uses one RAM image and no shared TCG changes.
+
+Use the Lua-enabled build above. Run the flash test with the normal
+runner. For a separate diagnostic runner, run the following once per
+fresh build with GNU ld and Ninja. The wrapper counts RAM slow writes by
+4 KiB page, assuming RAM is the first RAMBlock. Page 7f is the top Neo
+page. The wrapper works with the earlier machine too. The counters
+printed by ALPHA_STATS in the updated machine include flash bytes and
+stack evictions. Use the normal runner without counters for timing.
+
+```bash
+build="$work/qemu/build"
+"$build/alpha-lua-qemu" "$tools/flash.lua"
+bash "$tools/profile.sh" "$build"
+export ALPHA_LUA="$build/profile/alpha-lua-qemu" ALPHA_STATS=1
+export BETAWISE_EMULATOR="$PWD/betawise/tests/alphasmart-emu/run"
+(cd betawise && python3 -B tests/filemanager/archive/check-ui.py --model neo)
+```
+
+Using the same board sources and pinned Unicorn slot as above, the
+ten archive sessions took the following process CPU seconds. Each
+entry sums user and system time for five sessions, excluding fixture
+generation. The new Unicorn runner uses the private MC68000 system
+selector, direct SR reads and an array read mapping. The original
+runner used the slot-zero workaround. All four runs passed.
+
+| Archive | QEMU before | QEMU after | Unicorn before | Unicorn after |
+| --- | ---: | ---: | ---: | ---: |
+| AS3000 | 15.78 | 3.70 | 9.37 | 9.46 |
+| Neo | 28.59 | 4.78 | 12.73 | 10.96 |
+| Combined | 44.37 | 8.48 | 22.10 | 20.42 |
+
+On the fixed-work microbenchmarks, checking for a requested exit only
+after a potential bus callback reduced the stack and unmatched write
+medians from 9.34 and 8.84 ms to 8.48 and 7.69 ms (three rotations).
+This change cannot explain the USB result with no data probes.
+
+The USB rows below include the Python driver and build overhead, using
+the same three applet cases on each model. Values are user plus system
+CPU seconds for a single pass. Host load varied substantially. Treat
+the two Neo results as ties. All 18 tests passed, including the packet,
+recovery and callback restoration checks.
+
+| Applet USB | QEMU after | Unicorn after |
+| --- | ---: | ---: |
+| AS3000 | 13.68 | 24.89 |
+| Neo | 15.09 | 15.45 |
+| Early Neo | 15.41 | 15.32 |
+
+An additional Neo writable MTP run (`check-usb-neo.py --case m-w`)
+isolated costs using runner CPU seconds only. The original QEMU used
+21.69 s, range updates alone 18.64 s and the final machine 4.47 s.
+The last two copied zero changed flash bytes. Four stack evictions in
+the last run relieved the repeated store checks. Guest work was similar
+at 72 to 74 million blocks. Original Unicorn used 17.74 s. The CPU port
+with guest frames and direct SR reads used 13.37 s. Adding direct flash
+reads and range invalidation reduced this to 4.61 s. These are individual
+runs. USB polling, interrupt schedules and host frequency vary.
+
+For the new Unicorn runner see the private experiment/alphasmart branch
+at a06d2dc0 in the Unicorn checkout. The changes are local to the two
+experiments. No system libraries or desktop defaults are required.

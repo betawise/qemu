@@ -145,7 +145,7 @@ extern "C" void alpha_write(uint32_t addr, unsigned size, uint64_t value)
         bool direct = board.classic
             ? board.ez.nor.mode == decltype(board.ez.nor.mode)::Array
             : board.nor.ArrayMode();
-        alpha_flash_mode(direct, board.flash.data());
+        alpha_flash_mode(direct);
     }
 }
 

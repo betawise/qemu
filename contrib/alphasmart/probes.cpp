@@ -238,6 +238,10 @@ extern "C" u32 alpha_bus(u32 pc, u32 addr, u32 value, unsigned op)
         return value;
     }
     tap_pc = pc;
-    return observe(write, addr, value, size);
+    value = observe(write, addr, value, size);
+    if (interrupted()) {
+        alpha_request_exit();
+    }
+    return value;
 }
 } /* namespace standalone */

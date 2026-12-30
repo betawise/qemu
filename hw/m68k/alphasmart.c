@@ -40,6 +40,10 @@ static unsigned pending_cycles;
 static unsigned poll_cycles;
 static bool poll_requested;
 static uint64_t last_end;
+static uint32_t stack_page;
+static unsigned stack_cooldown;
+static uint64_t stack_evictions;
+static uint64_t flash_bytes, flash_updates, flash_switches;
 static uint64_t blocks, retries, polls, mmio_exits, copied;
 static uint64_t estimated_cycles, interrupts;
 
@@ -66,6 +70,19 @@ void HELPER(alpha_block)(CPUM68KState *env, void *opaque)
         }
         retries++;
         return;
+    }
+    /*
+     * Firmware copies flash routines to the top stack page. Leaving
+     * even one translation there puts every subsequent stack store
+     * through TCG's code invalidation path. Retire cold translations
+     * after a short grace period for calls back into the routine.
+     * Normal TCG self-modifying code checks remain active throughout.
+     */
+    if (tb->pc - stack_page < TARGET_PAGE_SIZE) {
+        stack_cooldown = 64;
+    } else if (unlikely(stack_cooldown) && !--stack_cooldown) {
+        alpha_invalidate(stack_page, TARGET_PAGE_SIZE);
+        stack_evictions++;
     }
     if (pending_cycles >= poll_cycles || poll_requested) {
         bool leave = alpha_mode == ALPHA_BLOCK;
@@ -108,18 +125,16 @@ void HELPER(alpha_point)(CPUM68KState *env, uint32_t pc)
 uint32_t HELPER(alpha_access)(CPUM68KState *env, uint32_t pc, uint32_t addr,
                               uint32_t value, uint32_t op)
 {
-    uint32_t result;
-
     /* An odd word or long faults before reaching the write bus. */
     if ((op & ALPHA_STORE) && (addr & 1) && (op & ALPHA_SIZE) > 1) {
         return value;
     }
-    result = alpha_bus(pc, addr, value, op);
+    return alpha_bus(pc, addr, value, op);
+}
 
-    if (alpha_interrupted()) {
-        cpu_exit(env_cpu(env));
-    }
-    return result;
+void alpha_request_exit(void)
+{
+    cpu_exit(CPU(processor));
 }
 
 uint32_t alpha_register(unsigned reg, bool write, uint32_t value)
@@ -260,15 +275,23 @@ static const MemoryRegionOps board_ops = {
     .impl.max_access_size = 2,
 };
 
-void alpha_flash_mode(bool direct, const uint8_t *image)
+void alpha_changed(const uint8_t *image, unsigned offset, unsigned length)
+{
+    uint8_t *mirror = memory_region_get_ram_ptr(&flash);
+
+    assert((uint64_t)offset + length <= memory_region_size(&flash));
+    if (memcmp(mirror + offset, image + offset, length)) {
+        memcpy(mirror + offset, image + offset, length);
+        memory_region_flush_rom_device(&flash, offset, length);
+        flash_updates++;
+        flash_bytes += length;
+    }
+}
+
+void alpha_flash_mode(bool direct)
 {
     if (direct != direct_flash) {
-        if (direct) {
-            size_t size = memory_region_size(&flash);
-
-            memcpy(memory_region_get_ram_ptr(&flash), image, size);
-            memory_region_flush_rom_device(&flash, 0, size);
-        }
+        flash_switches++;
         direct_flash = direct;
         tlb_flush(CPU(processor));
     }
@@ -292,6 +315,8 @@ uint8_t *alpha_reset(const uint8_t *data, unsigned ram_size,
     }
     memcpy(memory_region_get_ram_ptr(&flash), image,
            memory_region_size(&flash));
+    stack_page = ram_size - TARGET_PAGE_SIZE;
+    stack_cooldown = 0;
     direct_flash = true;
     processor->env.aregs[7] = ldl_be_p(data);
     processor->env.pc = ldl_be_p(data + 4);
@@ -357,6 +382,10 @@ static void run_tests(CPUState *cs, run_on_cpu_data unused)
     int status = alpha_tests();
 
     if (getenv("ALPHA_STATS")) {
+        fprintf(stderr, "stack_evictions=%" PRIu64 "\n", stack_evictions);
+        fprintf(stderr, "flash_bytes=%" PRIu64 " updates=%" PRIu64
+                " switches=%" PRIu64 "\n", flash_bytes, flash_updates,
+                flash_switches);
         fprintf(stderr, "blocks=%" PRIu64 " retries=%" PRIu64
                 " polls=%" PRIu64 " mmio_exits=%" PRIu64
                 " copied=%" PRIu64 " cycles=%" PRIu64 " irq=%" PRIu64 "\n",

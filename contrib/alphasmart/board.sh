@@ -37,8 +37,32 @@ void CheckBoard(bool classic)
 EOF
 sed -i '/^    unsigned rejected_commands/i\
     bool ArrayMode() const {\
-        return view == Memory && !prefix && next == Collect && !bypass;\
+        return view == Memory;\
     }' board/flash.h
+# Keep the executable mirror coherent at the point each chip actually
+# changes storage. The AS3000 completes its write in Advance(), while
+# Neo completes in Write(). The device model owns sector geometry.
+sed -i '
+    /^namespace standalone/i\
+extern "C" void alpha_changed(const uint8_t *, unsigned, unsigned);
+    /image\[offset+1\] \&= data;/a\
+            alpha_changed(image.data(), offset, 2);
+    /std::fill_n(image.begin()/a\
+            alpha_changed(image.data(), offset / bytes * bytes, bytes);
+    /if(op == 0x10) std::fill(image.begin()/c\
+            if(op == 0x10) {\
+                std::fill(image.begin(), image.end(), 255);\
+                alpha_changed(image.data(), 0, image.size());\
+            }
+' board/flash.h
+sed -i '
+    /^namespace standalone/i\
+extern "C" void alpha_changed(const uint8_t *, unsigned, unsigned);
+    /else flash\[address\] \&= data;/a\
+        alpha_changed(flash.data(), address, length ? length : 1);
+' as3000.h
+test "$(grep -c 'alpha_changed(' board/flash.h)" = 4
+test "$(grep -c 'alpha_changed(' as3000.h)" = 2
 flags=(-std=c++20 -O2 -DNDEBUG -fPIC -DALPHA_QEMU -I. -Iboard -I"$here")
 extra=()
 if [[ -n ${LUA_SOURCE:-} ]]; then

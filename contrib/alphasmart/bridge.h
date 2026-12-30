@@ -29,6 +29,7 @@ extern unsigned alpha_hooks;
 uint32_t alpha_register(unsigned reg, bool write, uint32_t value);
 void alpha_invalidate(uint32_t address, unsigned bytes);
 void alpha_flush(void);
+void alpha_request_exit(void);
 bool alpha_has_point(uint32_t pc);
 bool alpha_visit(uint32_t pc);
 uint32_t alpha_bus(uint32_t pc, uint32_t addr, uint32_t value, unsigned op);
@@ -36,6 +37,7 @@ bool alpha_interrupted(void);
 void alpha_copy_ram(uint8_t *ram);
 unsigned alpha_execute(unsigned level, unsigned vector, unsigned budget);
 bool alpha_halted(void);
-void alpha_flash_mode(bool direct, const uint8_t *flash);
+void alpha_changed(const uint8_t *image, unsigned offset, unsigned length);
+void alpha_flash_mode(bool direct);
 
 #endif
