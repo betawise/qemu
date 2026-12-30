@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Reuse the native board, including its firmware loaders and LCD tests. */
+extern "C" {
+#include "bridge.h"
+}
+#include <charconv>
+#include "machine.h"
+#include <cstdlib>
+#include <iostream>
+#include <string_view>
+
+int acceptance_main(int argc, char **argv);
+int frames_main(int argc, char **argv);
+
+namespace standalone {
+struct Machine::Engine {};
+static Machine *active;
+static unsigned quantum = 256;
+static uint64_t instructions;
+static uint64_t slices;
+
+Machine::Machine() = default;
+Machine::~Machine()
+{
+    if (active == this) {
+        active = nullptr;
+    }
+}
+
+void Machine::Start()
+{
+    if (board.ram.size() != (board.classic ? 0x40000 : 0x80000) ||
+        board.flash.size() != (board.classic ? 0x100000 : 0x400000)) {
+        throw std::runtime_error("Unsupported board geometry");
+    }
+    active = this;
+    alpha_reset(board.ram.data(), board.flash.data());
+}
+
+bool Machine::isStopped()
+{
+    return alpha_halted();
+}
+
+void Machine::RunUntil(uint64_t end)
+{
+    if (this != active) {
+        throw std::runtime_error("Inactive AlphaSmart board");
+    }
+    unsigned stalled = 0;
+    while (board.ticks < end) {
+        unsigned level = 0;
+        if (board.vz.active()) {
+            level = 6;
+            while (level && !board.vz.irq_at_level(level)) {
+                --level;
+            }
+        }
+        if (!level && alpha_halted()) {
+            board.Advance(board.IdleCycles());
+            continue;
+        }
+        unsigned vector = board.vz.irq_vector(level);
+        unsigned count = alpha_execute(level, vector, quantum);
+        ++slices;
+        instructions += count;
+        if (count) {
+            /* Estimate active time without modeling MC68000 bus cycles. */
+            board.Advance(12 * count);
+        } else if (alpha_halted()) {
+            board.Advance(board.IdleCycles());
+        } else if (++stalled > 10000) {
+            throw std::runtime_error("TCG stopped making progress");
+        }
+        if (count || alpha_halted()) {
+            stalled = 0;
+        }
+    }
+    alpha_copy_ram(board.ram.data());
+}
+} /* namespace standalone */
+
+extern "C" uint64_t alpha_read(uint32_t addr, unsigned size)
+{
+    auto &machine = *standalone::active;
+    return size == 1 ? machine.Fetch<false>(addr) & 255
+                     : machine.Fetch<true>(addr);
+}
+
+extern "C" void alpha_write(uint32_t addr, unsigned size, uint64_t value)
+{
+    auto &machine = *standalone::active;
+    if (size == 1) {
+        machine.Store<false>(addr, value);
+    } else {
+        machine.Store<true>(addr, value);
+    }
+    auto &board = machine.board;
+    if (addr - standalone::Flash < board.flash.size()) {
+        bool direct = board.classic
+            ? board.ez.nor.mode == decltype(board.ez.nor.mode)::Array
+            : board.nor.ArrayMode();
+        alpha_flash_mode(direct, board.flash.data());
+    }
+}
+
+/* Check MOVE.B (A1)+,(A0) to the Neo LCD without private firmware. */
+static int check_lcd_writeback()
+{
+    standalone::Machine machine;
+    constexpr uint16_t program[] = {
+        0x41f9, 0x0100, 0x8001, /* LEA LCD data,A0 */
+        0x43f8, 0x0800,         /* LEA $800,A1 */
+        0x1099, 0x1099,         /* Transfer two successive bytes */
+        0x21c9, 0x0804,         /* MOVE.L A1,$804 */
+        0x4e72, 0x2700,         /* STOP */
+    };
+    unsigned pc = 0x1000;
+
+    machine.Store<true>(0, 7);
+    machine.Store<true>(2, 0xfff0);
+    machine.Store<true>(6, pc);
+    machine.Store<true>(0x800, 0x8155);
+    for (auto word : program) {
+        machine.Store<true>(pc, word);
+        pc += 2;
+    }
+    machine.Start();
+    machine.RunUntil(10);
+    auto &lcd = machine.board.lcd[0];
+    if (!machine.isStopped() || lcd.ram[0] != 0x81 || lcd.ram[1] != 0x55 ||
+        standalone::be32(machine.board.ram.data() + 0x804) != 0x802) {
+        std::cerr << "LCD data or MOVE source writeback mismatch\n";
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int alpha_tests()
+{
+    char *model = std::getenv("ALPHA_MODEL");
+    char *roms = std::getenv("ALPHA_ROMS");
+    char *session = std::getenv("ALPHA_SESSION");
+    char *mode = std::getenv("ALPHA_TEST");
+    char program[] = "alphasmart";
+    char *args[] = {program, model, roms, mode, session, nullptr};
+
+    if (mode && std::string_view(mode) == "--selftest" &&
+        std::string_view(model) == "neo") {
+        return check_lcd_writeback();
+    }
+    if (!roms || !mode) {
+        return 2;
+    }
+    const char *value = std::getenv("ALPHA_QUANTUM");
+    if (value) {
+        const char *end = value + std::string_view(value).size();
+        auto result = std::from_chars(value, end, standalone::quantum);
+        if (result.ec != std::errc{} || result.ptr != end ||
+            !standalone::quantum || standalone::quantum > 1024) {
+            return 2;
+        }
+    }
+    int status;
+    if (std::string_view(mode) == "--frames" && session) {
+        args[3] = session;
+        args[4] = nullptr;
+        status = frames_main(4, args);
+    } else if (std::string_view(mode) == "--boot-frames") {
+        status = acceptance_main(4, args);
+    } else if (std::string_view(mode) == "--benchmark" && session) {
+        status = acceptance_main(5, args);
+    } else {
+        return 2;
+    }
+    std::cout.flush();
+    if (std::getenv("ALPHA_STATS")) {
+        std::cerr << standalone::instructions << " guest instructions in ";
+        std::cerr << standalone::slices << " slices\n";
+    }
+    return status;
+}
