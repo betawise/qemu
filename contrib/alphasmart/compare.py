@@ -12,23 +12,46 @@ import tempfile
 import time
 
 
+STAGES = ("copy", "shared", "block", "inline", "event", "direct")
+NATIVE = ("moira", "unicorn", "slot")
+
+
+def schedule(engine):
+    name, _, quantum = engine.partition("-")
+    if name == "qemu" or engine == "original":
+        name = "copy"
+    if not quantum:
+        quantum = "256"
+    if name not in STAGES or not quantum.isdecimal():
+        raise ValueError(f"unknown schedule {engine}")
+    if not 1 <= int(quantum) <= 1024:
+        raise ValueError("batch must be in 1..1024")
+    return name, quantum
+
+
 def child_cpu():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
 
 
-def run(args, work, model, roms, engine, test):
+def run(args, work, model, roms, engine, test, profile=False):
     environment = os.environ.copy()
     session = work / "fixture/editor"
-    if engine.startswith("qemu"):
-        quantum = engine.split("-")[1]
+    if engine not in NATIVE:
+        stage, quantum = schedule(engine)
+        environment.pop("ALPHA_STATS", None)
+        if profile:
+            print(model, engine, test, flush=True)
+            environment["ALPHA_STATS"] = "1"
         environment.update(ALPHA_MODEL=model, ALPHA_ROMS=str(roms),
                            ALPHA_SESSION=str(session), ALPHA_TEST=test,
-                           ALPHA_QUANTUM=quantum)
-        command = [args.qemu, "-M", "alphasmart", "-nodefaults",
-                   "-no-user-config",
-                   "-display", "none", "-accel", "tcg,thread=single",
-                   "-icount", "shift=0"]
+                           ALPHA_MODE=stage, ALPHA_QUANTUM=quantum)
+        binary = args.original if engine == "original" else args.qemu
+        command = [binary, "-M", "alphasmart", "-nodefaults",
+                   "-no-user-config", "-display", "none",
+                   "-accel", "tcg,thread=single"]
+        if stage in ("copy", "shared"):
+            command.extend(["-icount", "shift=0"])
     else:
         environment["UNICORN_BATCH"] = "128"
         suffix = "" if engine == "moira" else "-" + engine
@@ -76,8 +99,13 @@ def compare(args, work, model, roms):
     failed = False
     for engine in args.engines:
         try:
+            # The legacy binary only has the Neo writeback probe.
+            legacy = engine == "original" and model == "as3000"
+            if engine not in NATIVE and not legacy:
+                run(args, work, model, roms, engine, "--selftest")
             for test in ("--boot-frames", "--frames", "--benchmark"):
-                data, _ = run(args, work, model, roms, engine, test)
+                profile = args.profile and engine not in NATIVE
+                data, _ = run(args, work, model, roms, engine, test, profile)
                 verify(model, test, data, reference.get(test))
             print(model, engine, "passed boot, editor frames and document",
                   flush=True)
@@ -105,20 +133,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("qemu", "native", "as3000", "neo"):
         parser.add_argument("--" + option, type=Path, required=True)
-    engines = ["moira", "unicorn", "slot", "qemu-32", "qemu-256"]
-    parser.add_argument("--engines", nargs="+", default=engines)
+    parser.add_argument("--original", type=Path,
+                        help="also benchmark the 18d50b4b83 executable")
+    parser.add_argument("--profile", action="store_true",
+                        help="print board counters during validation")
+    parser.add_argument("--engines", nargs="+")
     parser.add_argument("--trials", type=int, default=5)
     args = parser.parse_args()
+    if args.original:
+        args.original = args.original.resolve()
+    if not args.engines:
+        args.engines = list(NATIVE)
+        if args.original:
+            args.engines.append("original")
+        args.engines.extend(STAGES)
+    if "original" in args.engines and not args.original:
+        parser.error("original requires --original PATH")
     if args.trials < 1:
         parser.error("--trials must be positive")
+    if len(set(args.engines)) != len(args.engines):
+        parser.error("duplicate engine")
     for engine in args.engines:
-        if engine in ("moira", "unicorn", "slot"):
-            continue
-        prefix, _, quantum = engine.partition("-")
-        if prefix != "qemu" or not quantum.isdecimal():
-            parser.error("expected moira, unicorn, slot or qemu-N")
-        if not 1 <= int(quantum) <= 1024:
-            parser.error("QEMU batch must be in 1..1024")
+        if engine not in NATIVE:
+            try:
+                schedule(engine)
+            except ValueError as error:
+                parser.error(str(error))
     args.native = args.native.resolve()
     args.qemu = args.qemu.resolve()
     failed = False

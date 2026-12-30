@@ -133,3 +133,10 @@ DEF_HELPER_3(ptest, void, env, i32, i32)
 DEF_HELPER_3(pflush, void, env, i32, i32)
 DEF_HELPER_FLAGS_1(reset, TCG_CALL_NO_RWG, void, env)
 #endif
+
+#ifdef CONFIG_DEVICES
+#include CONFIG_DEVICES
+#ifdef CONFIG_ALPHASMART
+DEF_HELPER_2(alpha_block, void, env, ptr)
+#endif
+#endif

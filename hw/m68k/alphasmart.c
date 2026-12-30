@@ -12,6 +12,9 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "exec/icount.h"
+#include "exec/helper-proto.h"
+#include "exec/translation-block.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
@@ -31,6 +34,69 @@ static MemoryRegion ram, flash, io;
 static bool direct_flash;
 static MemoryRegion flash_data;
 static TCGCPUOps board_tcg;
+AlphaMode alpha_mode;
+static unsigned pending_cycles;
+static unsigned poll_cycles;
+static bool poll_requested;
+static uint64_t last_end;
+static uint64_t blocks, retries, polls, mmio_exits, copied;
+static uint64_t estimated_cycles, interrupts;
+
+/*
+ * Charge the preceding block before executing the next one, including
+ * chained jumps. Use the native Unicorn adapter's bytes * 3 + 4 estimate.
+ * The helper runs before any guest instruction or change to lazy flags.
+ */
+void HELPER(alpha_block)(CPUM68KState *env, void *opaque)
+{
+    TranslationBlock *tb = opaque;
+    CPUState *cs = env_cpu(env);
+
+    if (tb_cflags(tb) & CF_MEMI_ONLY) {
+        /*
+         * I/O replay replaces one instruction of a partly executed TB.
+         * Drop the unexecuted suffix. The retry itself is already paid
+         * for, and cannot be interrupted between the two attempts.
+         */
+        uint64_t end = tb->pc + tb->size;
+
+        if (end <= last_end && (last_end - end) * 3 <= pending_cycles) {
+            pending_cycles -= (last_end - end) * 3;
+        }
+        retries++;
+        return;
+    }
+    if (pending_cycles >= poll_cycles || poll_requested) {
+        bool leave = alpha_mode == ALPHA_BLOCK;
+
+        polls++;
+        poll_requested = false;
+        if (!leave) {
+            leave = alpha_advance(pending_cycles, env->pending_level,
+                                  env->pending_vector);
+            estimated_cycles += pending_cycles;
+            pending_cycles = 0;
+        }
+        if (leave) {
+            env->pc = tb->pc;
+            cs->exception_index = EXCP_INTERRUPT;
+            cpu_loop_exit(cs);
+        }
+    }
+    last_end = tb->pc + tb->size;
+    pending_cycles += tb->size * 3 + 4;
+    blocks++;
+}
+
+static void request_poll(void)
+{
+    if (alpha_mode >= ALPHA_EVENT) {
+        poll_requested = true;
+    } else {
+        mmio_exits++;
+        cpu_exit(CPU(processor));
+    }
+}
 
 /* Instruction fetch sees the array even during flash identification. */
 static bool board_fill(CPUState *cs, vaddr addr, int size, MMUAccessType type,
@@ -49,12 +115,22 @@ static bool board_fill(CPUState *cs, vaddr addr, int size, MMUAccessType type,
     return m68k_cpu_tlb_fill(cs, addr, size, type, index, probe, ra);
 }
 
+static bool board_interrupt(CPUState *cs, int request)
+{
+    if (m68k_cpu_exec_interrupt(cs, request)) {
+        interrupts++;
+        return true;
+    }
+    return false;
+}
+
 static void alpha_cpu_class_init(ObjectClass *oc, const void *data)
 {
     CPUClass *cc = CPU_CLASS(oc);
 
     board_tcg = *cc->tcg_ops;
     board_tcg.tlb_fill = board_fill;
+    board_tcg.cpu_exec_interrupt = board_interrupt;
     cc->tcg_ops = &board_tcg;
 }
 
@@ -76,7 +152,7 @@ static uint64_t board_read(void *opaque, hwaddr addr, unsigned size)
     value = alpha_read(addr, size);
     /* Let the Neo PLL advance before the next firmware polling loop. */
     if ((addr & 0xffffff00) == REG_BASE + 0x200) {
-        cpu_exit(CPU(processor));
+        request_poll();
     }
     return value;
 }
@@ -88,7 +164,7 @@ static void board_write(void *opaque, hwaddr addr, uint64_t value,
     alpha_write(addr, size, value);
     /* Reevaluate the interrupt pins after acknowledging an interrupt. */
     if (addr >= REG_BASE) {
-        cpu_exit(CPU(processor));
+        request_poll();
     }
 }
 
@@ -118,7 +194,7 @@ void alpha_flash_mode(bool direct, const uint8_t *image)
     }
 }
 
-void alpha_reset(const uint8_t *data, const uint8_t *image)
+uint8_t *alpha_reset(const uint8_t *data, const uint8_t *image)
 {
     CPUState *cs = CPU(processor);
 
@@ -130,10 +206,14 @@ void alpha_reset(const uint8_t *data, const uint8_t *image)
     direct_flash = true;
     processor->env.aregs[7] = ldl_be_p(data);
     processor->env.pc = ldl_be_p(data + 4);
+    poll_requested = false;
+    pending_cycles = 0;
+    return memory_region_get_ram_ptr(&ram);
 }
 
 void alpha_copy_ram(uint8_t *data)
 {
+    copied += memory_region_size(&ram);
     memcpy(data, memory_region_get_ram_ptr(&ram), memory_region_size(&ram));
 }
 
@@ -147,7 +227,7 @@ unsigned alpha_execute(unsigned level, unsigned vector, unsigned budget)
 {
     CPUState *cs = CPU(processor);
     CPUM68KState *env = &processor->env;
-    int64_t before;
+    unsigned cycles;
     int reason;
 
     if (level != env->pending_level ||
@@ -159,23 +239,41 @@ unsigned alpha_execute(unsigned level, unsigned vector, unsigned budget)
     }
     qatomic_set(&cs->exit_request, false);
     bql_unlock();
-    before = icount_get_raw();
-    icount_prepare_for_run(cs, budget);
-    reason = tcg_cpu_exec(cs);
-    icount_process_data(cs);
+    if (alpha_mode < ALPHA_BLOCK) {
+        int64_t before = icount_get_raw();
+
+        icount_prepare_for_run(cs, budget);
+        reason = tcg_cpu_exec(cs);
+        icount_process_data(cs);
+        cycles = (icount_get_raw() - before) * 12;
+    } else {
+        poll_cycles = budget * 12;
+        reason = tcg_cpu_exec(cs);
+        cycles = pending_cycles;
+        pending_cycles = 0;
+        poll_requested = false;
+    }
     bql_lock();
     if (reason != EXCP_INTERRUPT && reason != EXCP_HLT &&
         reason != EXCP_HALTED) {
         error_report("Unexpected TCG exit %d at %08x", reason, env->pc);
         exit(1);
     }
-    return icount_get_raw() - before;
+    estimated_cycles += cycles;
+    return cycles;
 }
 
 static void run_tests(CPUState *cs, run_on_cpu_data unused)
 {
     int status = alpha_tests();
 
+    if (getenv("ALPHA_STATS")) {
+        fprintf(stderr, "blocks=%" PRIu64 " retries=%" PRIu64
+                " polls=%" PRIu64 " mmio_exits=%" PRIu64
+                " copied=%" PRIu64 " cycles=%" PRIu64 " irq=%" PRIu64 "\n",
+                blocks, retries, polls, mmio_exits, copied, estimated_cycles,
+                interrupts);
+    }
     if (status) {
         error_report("AlphaSmart stopped at PC=%08x SR=%04x SP=%08x",
                      processor->env.pc, processor->env.sr,
@@ -199,9 +297,24 @@ static void alpha_init(MachineState *machine)
     MemoryRegion *bus = get_system_memory();
     const char *model = getenv("ALPHA_MODEL");
     bool classic = g_strcmp0(model, "as3000") == 0;
+    const char *mode = getenv("ALPHA_MODE");
+    static const char *const names[] = {
+        "copy", "shared", "block", "inline", "event", "direct"
+    };
+    unsigned index;
 
-    if ((!classic && g_strcmp0(model, "neo")) || !icount_enabled()) {
-        error_report("Set ALPHA_MODEL=as3000 or neo and use -icount shift=0");
+    for (index = 0; index < ARRAY_SIZE(names); index++) {
+        if (!mode || !strcmp(mode, names[index])) {
+            break;
+        }
+    }
+    if (index == ARRAY_SIZE(names) || (!classic && g_strcmp0(model, "neo"))) {
+        error_report("Unknown ALPHA_MODE or ALPHA_MODEL");
+        exit(1);
+    }
+    alpha_mode = index;
+    if (!!icount_enabled() != (alpha_mode < ALPHA_BLOCK)) {
+        error_report("Use -icount shift=0 only for copy and shared modes");
         exit(1);
     }
     if (strcmp(machine->cpu_type, TYPE_ALPHA_CPU)) {

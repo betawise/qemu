@@ -36,6 +36,10 @@
 #include "exec/helper-info.c.inc"
 #undef  HELPER_H
 
+#ifdef CONFIG_ALPHASMART
+#include "contrib/alphasmart/bridge.h"
+#endif
+
 //#define DEBUG_DISPATCH 1
 
 #define DEFO32(name, offset) static TCGv QREG_##name;
@@ -6267,6 +6271,11 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
 
 static void m68k_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
 {
+#ifdef CONFIG_ALPHASMART
+    if (alpha_mode >= ALPHA_BLOCK) {
+        gen_helper_alpha_block(tcg_env, tcg_constant_ptr(dcbase->tb));
+    }
+#endif
 }
 
 static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -6288,6 +6297,17 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         return;
     }
 
+#ifdef CONFIG_ALPHASMART
+    /*
+     * The private, single-CPU board can service synchronous MMIO in
+     * place. It polls for events between blocks and never uses icount
+     * in this mode. Set this after the generic block entry guard.
+     */
+    if (alpha_mode == ALPHA_DIRECT && dcbase->num_insns == 1) {
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUState, neg.can_do_io) - sizeof(CPUState));
+    }
+#endif
     insn = read_im16(env, dc);
     dc->insn = insn;
 

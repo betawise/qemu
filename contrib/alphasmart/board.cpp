@@ -6,9 +6,11 @@ extern "C" {
 #include <charconv>
 #include "machine.h"
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string_view>
 
+void CheckBoard(bool classic);
 int acceptance_main(int argc, char **argv);
 int frames_main(int argc, char **argv);
 
@@ -16,7 +18,8 @@ namespace standalone {
 struct Machine::Engine {};
 static Machine *active;
 static unsigned quantum = 256;
-static uint64_t instructions;
+static uint64_t deadline;
+static std::exception_ptr failure;
 static uint64_t slices;
 
 Machine::Machine() = default;
@@ -33,8 +36,16 @@ void Machine::Start()
         board.flash.size() != (board.classic ? 0x100000 : 0x400000)) {
         throw std::runtime_error("Unsupported board geometry");
     }
+    if (active && active != this && alpha_mode != ALPHA_COPY) {
+        auto &old = active->board;
+        std::ranges::copy(old.ram, old.initialRam.begin());
+        old.ram = std::span(old.initialRam).first(old.ram.size());
+    }
     active = this;
-    alpha_reset(board.ram.data(), board.flash.data());
+    auto data = alpha_reset(board.ram.data(), board.flash.data());
+    if (alpha_mode != ALPHA_COPY) {
+        board.ram = {data, board.ram.size()};
+    }
 }
 
 bool Machine::isStopped()
@@ -42,43 +53,69 @@ bool Machine::isStopped()
     return alpha_halted();
 }
 
+static unsigned interrupt_level(const Board &board)
+{
+    if (board.vz.active()) {
+        for (unsigned level = 6; level; --level) {
+            if (board.vz.irq_at_level(level)) {
+                return level;
+            }
+        }
+    }
+    return 0;
+}
+
 void Machine::RunUntil(uint64_t end)
 {
     if (this != active) {
         throw std::runtime_error("Inactive AlphaSmart board");
     }
+    deadline = end;
     unsigned stalled = 0;
     while (board.ticks < end) {
-        unsigned level = 0;
-        if (board.vz.active()) {
-            level = 6;
-            while (level && !board.vz.irq_at_level(level)) {
-                --level;
-            }
-        }
+        unsigned level = interrupt_level(board);
         if (!level && alpha_halted()) {
             board.Advance(board.IdleCycles());
             continue;
         }
         unsigned vector = board.vz.irq_vector(level);
-        unsigned count = alpha_execute(level, vector, quantum);
+        auto before = board.ticks;
+        unsigned cycles = alpha_execute(level, vector, quantum);
         ++slices;
-        instructions += count;
-        if (count) {
-            /* Estimate active time without modeling MC68000 bus cycles. */
-            board.Advance(12 * count);
-        } else if (alpha_halted()) {
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (cycles) {
+            board.Advance(cycles);
+        } else if (alpha_halted() && board.ticks < end) {
             board.Advance(board.IdleCycles());
+        }
+        if (cycles || alpha_halted() || board.ticks != before) {
+            stalled = 0;
         } else if (++stalled > 10000) {
             throw std::runtime_error("TCG stopped making progress");
         }
-        if (count || alpha_halted()) {
-            stalled = 0;
-        }
     }
-    alpha_copy_ram(board.ram.data());
+    if (alpha_mode == ALPHA_COPY) {
+        alpha_copy_ram(board.ram.data());
+    }
 }
 } /* namespace standalone */
+
+/* Never propagate a C++ exception through generated code. */
+extern "C" bool alpha_advance(unsigned cycles, unsigned level, unsigned vector)
+{
+    auto &board = standalone::active->board;
+    try {
+        board.Advance(cycles);
+        unsigned next = standalone::interrupt_level(board);
+        return board.ticks >= standalone::deadline || next != level ||
+               (next && board.vz.irq_vector(next) != vector);
+    } catch (...) {
+        standalone::failure = std::current_exception();
+        return true;
+    }
+}
 
 extern "C" uint64_t alpha_read(uint32_t addr, unsigned size)
 {
@@ -145,13 +182,6 @@ extern "C" int alpha_tests()
     char program[] = "alphasmart";
     char *args[] = {program, model, roms, mode, session, nullptr};
 
-    if (mode && std::string_view(mode) == "--selftest" &&
-        std::string_view(model) == "neo") {
-        return check_lcd_writeback();
-    }
-    if (!roms || !mode) {
-        return 2;
-    }
     const char *value = std::getenv("ALPHA_QUANTUM");
     if (value) {
         const char *end = value + std::string_view(value).size();
@@ -160,6 +190,22 @@ extern "C" int alpha_tests()
             !standalone::quantum || standalone::quantum > 1024) {
             return 2;
         }
+    }
+    if (!mode) {
+        return 2;
+    }
+    if (std::string_view(mode) == "--selftest") {
+        bool classic = std::string_view(model) == "as3000";
+        try {
+            CheckBoard(classic);
+            return classic ? 0 : check_lcd_writeback();
+        } catch (const std::exception &error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (!roms) {
+        return 2;
     }
     int status;
     if (std::string_view(mode) == "--frames" && session) {
@@ -175,7 +221,6 @@ extern "C" int alpha_tests()
     }
     std::cout.flush();
     if (std::getenv("ALPHA_STATS")) {
-        std::cerr << standalone::instructions << " guest instructions in ";
         std::cerr << standalone::slices << " slices\n";
     }
     return status;
