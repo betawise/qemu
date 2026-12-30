@@ -23,10 +23,6 @@ static void sig_handler(int sig, siginfo_t *si, void *puc)
     assert(si->si_addr == expect_si_addr);
     assert(mc->gregs[R_PC] == expect_mc_pc);
 
-    if (sig == SIGBUS) {
-        /* Skip the illegal instruction and its padding byte. */
-        mc->gregs[R_PC] += 3;
-    }
     got_signal = 1;
 }
 
@@ -222,20 +218,6 @@ int main(int argc, char **argv)
     expect_sig = SIGTRAP;
     expect_si_code = TRAP_BRKPT;
     asm volatile(FMT0_STR("trap #15") : : FMT_INS);
-    CHECK_SIG;
-
-    /*
-     * A fetch at an odd PC must fault before decoding ILLEGAL.
-     * Test both a direct branch and an indirect jump.
-     */
-    sigaction(SIGBUS, &act, NULL);
-    expect_sig = SIGBUS;
-    expect_si_code = BUS_ADRALN;
-    asm volatile(FMT0_STR(".word 0x6001\n\t.byte 0")
-                 ".word 0x4afc\n\t.byte 0" : : FMT_INS);
-    CHECK_SIG;
-    asm volatile(FMT0_STR("move.l (%[ad]), %%a0\n\tjmp (%%a0)\n\t.byte 0")
-                 ".word 0x4afc\n\t.byte 0" : : FMT_INS : "a0");
     CHECK_SIG;
 
     return 0;

@@ -1064,6 +1064,9 @@ uint32_t HELPER(sats)(uint32_t val, uint32_t v)
 
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t sr)
 {
+    if (m68k_is_68000(env)) {
+        sr &= 0xa71f; /* T, S, interrupt mask and CCR */
+    }
     env->sr = sr & 0xffe0;
     cpu_m68k_set_ccr(env, sr);
     m68k_switch_sp(env);

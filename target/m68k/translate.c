@@ -312,6 +312,38 @@ static inline void gen_addr_fault(DisasContext *s)
     gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
 }
 
+static MemOp m68k_data_alignment(DisasContext *s, int opsize, bool store)
+{
+    if (opsize == OS_BYTE || !m68k_is_68000(s->env)) {
+        return MO_UNALN;
+    }
+#ifndef CONFIG_USER_ONLY
+    {
+        /*
+         * Keep the opcode and the PC offsets of the read and write in
+         * the unwind data. No guest memory reread is needed on a fault.
+         */
+        TCGOp *start = s->base.insn_start;
+        uint32_t info = tcg_get_insn_start_param(start, 2);
+        int shift = store ? M68K_STORE_PC_SHIFT : M68K_LOAD_PC_SHIFT;
+        unsigned offset = s->pc - s->base.pc_next;
+
+        /*
+         * Predecrement word operands advance the prefetch PC. MOVE
+         * destinations use a separate mode field and MOVEM a list.
+         */
+        if (opsize == OS_WORD && (s->insn & 0x38) == 0x20 &&
+            (s->insn & 0xfb80) != 0x4880 &&
+            !(store && (s->insn >> 12) == 3)) {
+            offset += 2;
+        }
+        info = deposit32(info, shift, 8, offset);
+        tcg_set_insn_start_param(start, 2, info | s->insn);
+    }
+#endif
+    return MO_ALIGN_2;
+}
+
 /*
  * Generate a load from the specified address.  Narrow values are
  *  sign extended to full register width.
@@ -326,7 +358,8 @@ static inline TCGv gen_load(DisasContext *s, int opsize, TCGv addr,
     case OS_WORD:
     case OS_LONG:
         tcg_gen_qemu_ld_tl(tmp, addr, index,
-                           opsize | (sign ? MO_SIGN : 0) | MO_TE);
+                           opsize | (sign ? MO_SIGN : 0) | MO_TE |
+                           m68k_data_alignment(s, opsize, false));
         break;
     default:
         g_assert_not_reached();
@@ -342,7 +375,8 @@ static inline void gen_store(DisasContext *s, int opsize, TCGv addr, TCGv val,
     case OS_BYTE:
     case OS_WORD:
     case OS_LONG:
-        tcg_gen_qemu_st_tl(val, addr, index, opsize | MO_TE);
+        tcg_gen_qemu_st_tl(val, addr, index, opsize | MO_TE |
+                           m68k_data_alignment(s, opsize, true));
         break;
     default:
         g_assert_not_reached();
@@ -442,7 +476,7 @@ static TCGv gen_lea_indexed(CPUM68KState *env, DisasContext *s, TCGv base)
 
     if (m68k_feature(s->env, M68K_FEATURE_M68K) &&
         !m68k_feature(s->env, M68K_FEATURE_SCALED_INDEX)) {
-        ext &= ~(3 << 9);
+        ext &= m68k_is_68000(env) ? ~0x700 : ~0x600;
     }
 
     if (ext & 0x100) {
@@ -853,6 +887,14 @@ static TCGv gen_ea_mode(CPUM68KState *env, DisasContext *s, int mode, int reg0,
             if (addrp) {
                 *addrp = tmp;
             }
+        }
+        /*
+         * A predecrement normally precedes the first bus cycle. The
+         * low word of a long MOVE store goes out before writeback.
+         */
+        if (m68k_is_68000(env) && opsize != OS_BYTE &&
+            !(what == EA_STORE && (s->insn >> 12) == 2)) {
+            tcg_gen_mov_i32(cpu_aregs[reg0], tmp);
         }
         result = gen_ldst(s, opsize, tmp, val, what, index);
         if (what == EA_STORE || !addrp) {
@@ -1491,7 +1533,16 @@ DISAS_INSN(dbcc)
     tmp = tcg_temp_new();
     tcg_gen_ext16s_i32(tmp, reg);
     tcg_gen_addi_i32(tmp, tmp, -1);
-    gen_partset_reg(OS_WORD, reg, tmp);
+    if (m68k_is_68000(env) && (offset & 1)) {
+        /* A taken DBcc checks the target before committing the count. */
+        TCGv result = tcg_temp_new();
+
+        tcg_gen_movcond_i32(TCG_COND_EQ, result, tmp, tcg_constant_i32(-1),
+                            tmp, reg);
+        gen_partset_reg(OS_WORD, reg, result);
+    } else {
+        gen_partset_reg(OS_WORD, reg, tmp);
+    }
     tcg_gen_brcondi_i32(TCG_COND_EQ, tmp, -1, l1);
     gen_jmp_tb(s, 1, base + offset, s->base.pc_next);
     gen_set_label(l1);
@@ -1554,6 +1605,9 @@ DISAS_INSN(divw)
     /* dest.l / src.w */
 
     SRC_EA(env, src, OS_WORD, sign, NULL);
+    if (m68k_is_68000(env)) {
+        do_writebacks(s);
+    }
     destr = tcg_constant_i32(REG(insn, 9));
     ilen = tcg_constant_i32(s->pc - s->base.pc_next);
     if (sign) {
@@ -1612,9 +1666,14 @@ DISAS_INSN(divl)
     set_cc_op(s, CC_OP_FLAGS);
 }
 
-static void bcd_add(TCGv dest, TCGv src)
+static void bcd_add(DisasContext *s, TCGv dest, TCGv src)
 {
     TCGv t0, t1;
+
+    if (m68k_is_68000(s->env)) {
+        gen_helper_m68000_bcd(dest, tcg_env, dest, src, tcg_constant_i32(0));
+        return;
+    }
 
     /*
      * dest10 = dest10 + src10 + X
@@ -1677,9 +1736,14 @@ static void bcd_add(TCGv dest, TCGv src)
     tcg_gen_sub_i32(dest, t1, dest);
 }
 
-static void bcd_sub(TCGv dest, TCGv src)
+static void bcd_sub(DisasContext *s, TCGv dest, TCGv src)
 {
     TCGv t0, t1, t2;
+
+    if (m68k_is_68000(s->env)) {
+        gen_helper_m68000_bcd(dest, tcg_env, dest, src, tcg_constant_i32(1));
+        return;
+    }
 
     /*
      *  dest10 = dest10 - src10 - X
@@ -1748,7 +1812,7 @@ DISAS_INSN(abcd_reg)
 
     src = gen_extend(s, DREG(insn, 0), OS_BYTE, 0);
     dest = gen_extend(s, DREG(insn, 9), OS_BYTE, 0);
-    bcd_add(dest, src);
+    bcd_add(s, dest, src);
     gen_partset_reg(OS_BYTE, DREG(insn, 9), dest);
 
     bcd_flags(dest);
@@ -1767,7 +1831,7 @@ DISAS_INSN(abcd_mem)
     dest = gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE,
                        NULL_QREG, &addr, EA_LOADU, IS_USER(s));
 
-    bcd_add(dest, src);
+    bcd_add(s, dest, src);
 
     gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, dest, &addr,
                 EA_STORE, IS_USER(s));
@@ -1784,7 +1848,7 @@ DISAS_INSN(sbcd_reg)
     src = gen_extend(s, DREG(insn, 0), OS_BYTE, 0);
     dest = gen_extend(s, DREG(insn, 9), OS_BYTE, 0);
 
-    bcd_sub(dest, src);
+    bcd_sub(s, dest, src);
 
     gen_partset_reg(OS_BYTE, DREG(insn, 9), dest);
 
@@ -1804,7 +1868,7 @@ DISAS_INSN(sbcd_mem)
     dest = gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE,
                        NULL_QREG, &addr, EA_LOADU, IS_USER(s));
 
-    bcd_sub(dest, src);
+    bcd_sub(s, dest, src);
 
     gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, dest, &addr,
                 EA_STORE, IS_USER(s));
@@ -1823,7 +1887,7 @@ DISAS_INSN(nbcd)
 
     dest = tcg_temp_new();
     tcg_gen_movi_i32(dest, 0);
-    bcd_sub(dest, src);
+    bcd_sub(s, dest, src);
 
     DEST_EA(env, insn, OS_BYTE, dest, &addr);
 
@@ -2120,7 +2184,7 @@ DISAS_INSN(bitop_im)
 
     bitnum = read_im16(env, s);
     if (m68k_feature(s->env, M68K_FEATURE_M68K)) {
-        if (bitnum & 0xfe00) {
+        if (!m68k_is_68000(env) && (bitnum & 0xfe00)) {
             disas_undef(env, s, insn);
             return;
         }
@@ -2138,7 +2202,7 @@ DISAS_INSN(bitop_im)
         bitnum &= 7;
     else
         bitnum &= 31;
-    mask = 1 << bitnum;
+    mask = 1u << bitnum;
 
    tcg_gen_andi_i32(QREG_CC_Z, src1, mask);
 
@@ -2522,6 +2586,9 @@ DISAS_INSN(move)
         abort();
     }
     SRC_EA(env, src, opsize, 1, NULL);
+    if (m68k_is_68000(env)) {
+        do_writebacks(s);
+    }
     op = (insn >> 6) & 7;
     if (op == 1) {
         /* movea */
@@ -2532,6 +2599,24 @@ DISAS_INSN(move)
         /* normal move */
         uint16_t dest_ea;
         dest_ea = ((insn >> 9) & 7) | (op << 3);
+        if (m68k_is_68000(env) && op >= 2 && opsize != OS_BYTE) {
+            /* Stage the flags visible on the first write cycle. */
+            bool memory = (insn & 63) >= 16 && (insn & 63) != 60;
+
+            if (opsize == OS_WORD || op == 4 || dest_ea == 56) {
+                gen_logic_cc(s, src, opsize);
+            } else if (op == 5 || op == 6) {
+                if (memory) {
+                    gen_logic_cc(s, src, OS_LONG);
+                } else {
+                    gen_flush_flags(s);
+                    tcg_gen_andi_i32(QREG_CC_N, src, 0xffff0000);
+                    tcg_gen_or_i32(QREG_CC_Z, QREG_CC_Z, QREG_CC_N);
+                }
+            } else if (memory || dest_ea == 57) {
+                gen_logic_cc(s, src, memory ? OS_WORD : OS_LONG);
+            }
+        }
         DEST_EA(env, dest_ea, opsize, src, NULL);
         /* This will be correct because loads sign extend.  */
         gen_logic_cc(s, src, opsize);
@@ -2757,7 +2842,8 @@ DISAS_INSN(tas)
 
         switch (mode) {
         case 3: /* Indirect postincrement.  */
-            tcg_gen_addi_i32(AREG(insn, 0), addr, 1);
+            tcg_gen_addi_i32(AREG(insn, 0), addr,
+                             m68k_is_68000(env) && reg0 == 7 ? 2 : 1);
             break;
         case 4: /* Indirect predecrememnt.  */
             tcg_gen_mov_i32(AREG(insn, 0), addr);
@@ -2872,7 +2958,9 @@ DISAS_INSN(unlk)
     tcg_gen_mov_i32(src, reg);
     tmp = gen_load(s, OS_LONG, src, 0, IS_USER(s));
     tcg_gen_mov_i32(reg, tmp);
-    tcg_gen_addi_i32(QREG_SP, src, 4);
+    if (!m68k_is_68000(env) || reg != QREG_SP) {
+        tcg_gen_addi_i32(QREG_SP, src, 4);
+    }
 }
 
 #if !defined(CONFIG_USER_ONLY)
@@ -3015,8 +3103,7 @@ DISAS_INSN(branch)
     offset = (int8_t)insn;
     if (offset == 0) {
         offset = (int16_t)read_im16(env, s);
-    } else if (offset == -1 && (m68k_feature(env, M68K_FEATURE_BCCL) ||
-                                m68k_feature(env, M68K_FEATURE_CF_ISA_A))) {
+    } else if (offset == -1 && !m68k_is_68000(env)) {
         offset = read_im32(env, s);
     }
     if (op == 1) {
@@ -3141,27 +3228,35 @@ DISAS_INSN(subx_reg)
     gen_partset_reg(opsize, DREG(insn, 9), QREG_CC_N);
 }
 
+/* Long ADDX/SUBX fetch the low word before committing predecrement. */
+static TCGv gen_load_extend_operand(DisasContext *s, int reg, int opsize)
+{
+    TCGv areg = cpu_aregs[reg];
+    TCGv addr = areg;
+    TCGv value;
+    int step = opsize_bytes(opsize);
+
+    if (m68k_is_68000(s->env)) {
+        if (opsize == OS_LONG) {
+            addr = tcg_temp_new();
+        } else if (opsize == OS_BYTE && reg == 7) {
+            step = 2;
+        }
+    }
+    tcg_gen_subi_i32(addr, areg, step);
+    value = gen_load(s, opsize, addr, 1, IS_USER(s));
+    tcg_gen_mov_i32(areg, addr);
+    return value;
+}
+
 DISAS_INSN(subx_mem)
 {
-    TCGv src;
-    TCGv addr_src;
-    TCGv dest;
-    TCGv addr_dest;
-    int opsize;
-
-    opsize = insn_opsize(insn);
-
-    addr_src = AREG(insn, 0);
-    tcg_gen_subi_i32(addr_src, addr_src, opsize_bytes(opsize));
-    src = gen_load(s, opsize, addr_src, 1, IS_USER(s));
-
-    addr_dest = AREG(insn, 9);
-    tcg_gen_subi_i32(addr_dest, addr_dest, opsize_bytes(opsize));
-    dest = gen_load(s, opsize, addr_dest, 1, IS_USER(s));
+    int opsize = insn_opsize(insn);
+    TCGv src = gen_load_extend_operand(s, REG(insn, 0), opsize);
+    TCGv dest = gen_load_extend_operand(s, REG(insn, 9), opsize);
 
     gen_subx(s, src, dest, opsize);
-
-    gen_store(s, opsize, addr_dest, QREG_CC_N, IS_USER(s));
+    gen_store(s, opsize, AREG(insn, 9), QREG_CC_N, IS_USER(s));
 }
 
 DISAS_INSN(mov3q)
@@ -3214,6 +3309,9 @@ DISAS_INSN(cmpm)
     /* Post-increment load (mode 3) from Ay.  */
     src = gen_ea_mode(env, s, 3, REG(insn, 0), opsize,
                       NULL_QREG, NULL, EA_LOADS, IS_USER(s));
+    if (m68k_is_68000(env)) {
+        do_writebacks(s);
+    }
     /* Post-increment load (mode 3) from Ax.  */
     dst = gen_ea_mode(env, s, 3, REG(insn, 9), opsize,
                       NULL_QREG, NULL, EA_LOADS, IS_USER(s));
@@ -3347,25 +3445,12 @@ DISAS_INSN(addx_reg)
 
 DISAS_INSN(addx_mem)
 {
-    TCGv src;
-    TCGv addr_src;
-    TCGv dest;
-    TCGv addr_dest;
-    int opsize;
-
-    opsize = insn_opsize(insn);
-
-    addr_src = AREG(insn, 0);
-    tcg_gen_subi_i32(addr_src, addr_src, opsize_bytes(opsize));
-    src = gen_load(s, opsize, addr_src, 1, IS_USER(s));
-
-    addr_dest = AREG(insn, 9);
-    tcg_gen_subi_i32(addr_dest, addr_dest, opsize_bytes(opsize));
-    dest = gen_load(s, opsize, addr_dest, 1, IS_USER(s));
+    int opsize = insn_opsize(insn);
+    TCGv src = gen_load_extend_operand(s, REG(insn, 0), opsize);
+    TCGv dest = gen_load_extend_operand(s, REG(insn, 9), opsize);
 
     gen_addx(s, src, dest, opsize);
-
-    gen_store(s, opsize, addr_dest, QREG_CC_N, IS_USER(s));
+    gen_store(s, opsize, AREG(insn, 9), QREG_CC_N, IS_USER(s));
 }
 
 static inline void shift_im(DisasContext *s, uint16_t insn, int opsize)
@@ -3542,7 +3627,7 @@ DISAS_INSN(shift_reg)
 
 DISAS_INSN(shift_mem)
 {
-    int logical = insn & 8;
+    int logical = insn & (m68k_is_68000(env) ? 0x200 : 8);
     int left = insn & 0x100;
     TCGv src;
     TCGv addr;
@@ -3560,6 +3645,9 @@ DISAS_INSN(shift_mem)
          */
         if (!logical && m68k_feature(s->env, M68K_FEATURE_M68K)) {
             src = gen_extend(s, src, OS_WORD, 1);
+            if (m68k_is_68000(env)) {
+                tcg_gen_ext16s_i32(QREG_CC_N, QREG_CC_N);
+            }
             tcg_gen_xor_i32(QREG_CC_V, QREG_CC_N, src);
         }
     } else {
@@ -4300,6 +4388,9 @@ DISAS_INSN(chk)
 
     gen_flush_flags(s);
     ilen = tcg_constant_i32(s->pc - s->base.pc_next);
+    if (m68k_is_68000(env)) {
+        do_writebacks(s);
+    }
     gen_helper_chk(tcg_env, reg, src, ilen);
 }
 
@@ -5752,6 +5843,85 @@ DISAS_INSN(to_mext)
 
 static disas_proc opcode_table[65536];
 
+/*
+ * Filter broad opcode patterns before translation. Invalid operands must
+ * trap before fetching extension words or evaluating either operand.
+ */
+static bool m68000_valid_operands(uint16_t op, disas_proc fn)
+{
+    unsigned ea = op & 63;
+    unsigned size = extract32(op, 6, 2);
+    bool areg = ea >= 8 && ea < 16;
+    bool memory = ea >= 16 && ea <= 57;
+    bool writable = ea < 8 || memory;
+    bool control = (ea >= 16 && ea < 24) || (ea >= 40 && ea <= 59);
+    bool data = !areg && ea <= 60;
+
+    if (fn == disas_move) {
+        unsigned dest = extract32(op, 6, 3) * 8 + extract32(op, 9, 3);
+
+        return ea <= 60 && dest <= 57 &&
+               ((op >> 12) != 1 || (!areg && (dest < 8 || dest >= 16)));
+    }
+    if (fn == disas_arith_im) {
+        /* ORI, ANDI and EORI have special CCR and SR encodings. */
+        unsigned kind = op >> 8;
+
+        return (size < 3 && writable) ||
+               (ea == 60 && size < 2 && (kind == 0 || kind == 2 || kind == 10));
+    }
+    if (fn == disas_bitop_im || fn == disas_bitop_reg) {
+        return size ? writable : data && (ea != 60 || fn == disas_bitop_reg);
+    }
+    if (fn == disas_chk) {
+        return (op & 0x180) == 0x180 && data;
+    }
+    if (fn == disas_jump || fn == disas_lea || fn == disas_pea) {
+        return control;
+    }
+    if (fn == disas_movem) {
+        if (op & 0x400) {
+            return control || (ea >> 3) == 3;
+        }
+        return (control && memory) || (ea >> 3) == 4;
+    }
+    if (fn == disas_ext) {
+        return !(op & 0x100);
+    }
+    if (fn == disas_move_from_ccr || op == 0x4ac8 || (op >> 8) == 0x0e) {
+        return false;
+    }
+    if ((op & 0xffc0) == 0x46c0 || fn == disas_move_to_ccr ||
+        fn == disas_mulw || fn == disas_divw) {
+        return data;
+    }
+    if (fn == disas_negx || fn == disas_clr || fn == disas_neg ||
+        fn == disas_not || fn == disas_nbcd || fn == disas_tst ||
+        fn == disas_tas || fn == disas_move_from_sr || fn == disas_scc ||
+        fn == disas_eor) {
+        return writable;
+    }
+    if (fn == disas_addsubq) {
+        return writable || (size && areg);
+    }
+    if (fn == disas_suba || fn == disas_adda || fn == disas_cmpa) {
+        return ea <= 60;
+    }
+    if (fn == disas_or || fn == disas_and || fn == disas_addsub) {
+        if (op & 0x100) {
+            return memory;
+        }
+        return data || (fn == disas_addsub && size && areg);
+    }
+    if (fn == disas_cmp) {
+        return data || (size && areg);
+    }
+    if (fn == disas_shift_mem || fn == disas_rotate_mem) {
+        return memory;
+    }
+    return true;
+}
+
 static void
 register_opcode (disas_proc proc, uint16_t opcode, uint16_t mask)
 {
@@ -5939,8 +6109,10 @@ void register_m68k_insns (CPUM68KState *env)
 
     /* Branch instructions.  */
     BASE(branch,    6000, f000);
-    /* Only ColdFire reserves unsupported long branch encodings. */
-    INSN(undef,     60ff, f0ff, CF_ISA_A);
+    if (!m68k_is_68000(env)) {
+        BASE(undef, 60ff, f0ff);
+    }
+    INSN(branch,    60ff, f0ff, BCCL);
     INSN(branch,    60ff, f0ff, CF_ISA_B);
     INSN(undef,     60ff, ffff, CF_ISA_B); /* bra.l */
     INSN(branch,    60ff, ffff, BRAL);
@@ -6052,6 +6224,14 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(move16_mem, f600, ffe0, M68040);
     INSN(move16_reg, f620, fff8, M68040);
 #undef INSN
+
+    if (m68k_is_68000(env)) {
+        for (unsigned op = 0; op < ARRAY_SIZE(opcode_table); op++) {
+            if (!m68000_valid_operands(op, opcode_table[op])) {
+                opcode_table[op] = disas_undef;
+            }
+        }
+    }
 }
 
 static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
@@ -6091,7 +6271,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     CPUM68KState *env = cpu_env(cpu);
     uint16_t insn;
 
-    if ((dc->pc & 1) && m68k_feature(env, M68K_FEATURE_M68K)) {
+    if ((dc->pc & 1) && m68k_is_68000(env)) {
         gen_addr_fault(dc);
         /* Give the TB a nonzero size without crossing a page boundary. */
         dc->base.pc_next++;

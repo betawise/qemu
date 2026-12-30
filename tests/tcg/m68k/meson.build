@@ -7,15 +7,16 @@ tests += {
     'cflags': ['-nostdlib', '-m68000'],
     'qemu_args': ['-cpu', 'm68000'],
   },
+  'data-align.S': {
+    'cflags': ['-nostdlib', '-m68000'],
+    'qemu_args': ['-cpu', 'm68000'],
+  },
+  'm68000.S': {
+    'cflags': ['-nostdlib', '-m68000'],
+    'qemu_args': ['-cpu', 'm68000'],
+  },
   'denormal.c': {},
   'trap.c': {},
-}
-
-tests += {
-  'branch-ff.S': {
-    'test_name': 'branch-ff-m68010',
-    'qemu_args': ['-cpu', 'm68010'],
-  },
 }
 
 if 'qemu-m68k' in emulators

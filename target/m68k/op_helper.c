@@ -23,6 +23,7 @@
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/probe.h"
 #include "semihosting/semihost.h"
 #include "qemu/plugin.h"
 
@@ -255,20 +256,25 @@ static inline void do_stack_frame(CPUM68KState *env, uint32_t *sp,
 static void m68000_address_frame(CPUM68KState *env, uint32_t *sp, uint16_t sr)
 {
     uint16_t ir = env->fault_ir;
-    uint16_t ssw;
+    uint16_t ssw = env->fault_ssw;
+    uint32_t addr = env->mmu.ar;
+    uint32_t pc = (ir || ssw) ? env->fault_pc : env->pc;
 
-    /*
-     * The unused high bits of the special status word reflect the IR.
-     * Instruction read, with the program function code of the old mode.
-     */
-    ssw = (ir & 0xffe0) | 0x10 | ((sr & SR_S) ? 6 : 2);
-    do_stack_frame(env, sp, 0, sr, 0, ir ? env->fault_pc : env->pc);
+    if (!ssw) {
+        /* Instruction fetch at an odd PC. */
+        ssw = M68K_SSW_READ | M68K_FC_PROGRAM;
+        addr = env->pc;
+    }
+    /* The unused high bits of the special status word reflect the IR. */
+    ssw |= (ir & 0xffe0) | ((sr & SR_S) ? M68K_FC_SUPER : 0);
+    do_stack_frame(env, sp, 0, sr, 0, pc);
     *sp -= 2;
     cpu_stw_be_mmuidx_ra(env, *sp, ir, MMU_KERNEL_IDX, 0);
     *sp -= 4;
-    cpu_stl_be_mmuidx_ra(env, *sp, env->pc, MMU_KERNEL_IDX, 0);
+    cpu_stl_be_mmuidx_ra(env, *sp, addr, MMU_KERNEL_IDX, 0);
     *sp -= 2;
     cpu_stw_be_mmuidx_ra(env, *sp, ssw, MMU_KERNEL_IDX, 0);
+    env->fault_ssw = 0;
 }
 
 static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
@@ -282,7 +288,13 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
     if (!is_hw) {
         switch (cs->exception_index) {
         case EXCP_RTE:
-            /* Return from an exception.  */
+            /* RTE reads the frame outside translated code. */
+            if (m68k_is_68000(env) && (env->aregs[7] & 1)) {
+                env->mmu.ar = env->aregs[7];
+                env->fault_ssw = M68K_SSW_READ | M68K_FC_DATA;
+                cs->exception_index = EXCP_ADDRESS;
+                break;
+            }
             m68k_rte(env);
             return;
         }
@@ -446,6 +458,109 @@ static inline void do_interrupt_m68k_hardirq(CPUM68KState *env)
     do_interrupt_all(env, 1);
 }
 
+/*
+ * The saved PC is the prefetch position at the failing bus cycle.
+ * The unwind record supplies the PC after the consumed extensions.
+ */
+static void m68000_data_fault(CPUM68KState *env, bool read, int mmu_idx)
+{
+    uint16_t ir = env->fault_ir;
+    unsigned ea = ir & 63;
+    unsigned mode = ea >> 3;
+    unsigned size = extract32(ir, 6, 2);
+
+    if (read && (ea & 0x3e) == 0x3a) {
+        env->fault_ssw = M68K_SSW_READ | M68K_FC_PROGRAM;
+    }
+    if ((ir & 0xfb80) == 0x4880) { /* MOVEM */
+        env->fault_pc += read && (mode == 6 || ea == 59) ? -2 : 2;
+        if (mode == 4 && (ir & 0x40)) {
+            env->mmu.ar += 2;
+        }
+        return;
+    }
+    if ((ir & 0xf138) == 0xb108 && size != 3) { /* CMPM */
+        if (size == 2 && (env->aregs[ir & 7] & 1)) {
+            env->aregs[ir & 7] += 2;
+        }
+        env->fault_pc += 2;
+        return;
+    }
+    if ((ir & 0xb138) == 0x9108 && size != 3) { /* ADDX, SUBX */
+        if (size == 2) {
+            env->mmu.ar += 2;
+        }
+        env->fault_pc += 2;
+        return;
+    }
+    if ((ir & 0xfff8) == 0x4e58) { /* UNLK */
+        env->fault_pc += 2;
+        return;
+    }
+    if ((ir & 0xfff8) == 0x4e70) { /* Return via stack */
+        return;
+    }
+    if ((ir >> 12) == 2 || (ir >> 12) == 3) {
+        bool word = (ir >> 12) == 3;
+
+        if (!read) {
+            unsigned dest = extract32(ir, 6, 3);
+            bool memory = ea >= 16 && ea != 60;
+
+            if (dest <= 4) {
+                env->fault_pc += 2;
+            } else if (dest == 7 && (ir & 0xe00) && memory) {
+                env->fault_pc -= 2;
+            }
+            if (word || memory || dest == 4 || dest == 7) {
+                env->cc_op = CC_OP_LOGIC;
+            } else if (dest == 5 || dest == 6) {
+                env->cc_op = CC_OP_FLAGS;
+            }
+            if (dest == 4) {
+                if (word) {
+                    /*
+                     * MOVE.W to -(An) advances IR before the write.
+                     * Avoid MMIO side effects or a nested fetch fault.
+                     */
+                    void *host = NULL;
+
+                    probe_access_flags(env, env->fault_pc - 2, 2,
+                                       MMU_INST_FETCH, mmu_idx, true, &host, 0);
+                    if (host) {
+                        env->fault_ir = lduw_be_p(host);
+                    }
+                } else {
+                    env->mmu.ar += 2; /* Low word first. */
+                }
+            }
+            return;
+        }
+    }
+    /* CLR and MOVE from SR read the destination before writing. */
+    if ((ir & 0xff00) == 0x4200 || (ir & 0xffc0) == 0x40c0) {
+        env->fault_ssw |= M68K_SSW_READ;
+    }
+    if (mode == 5 || mode == 6 || ea == 58 || ea == 59) {
+        env->fault_pc -= 2;
+    }
+}
+
+void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                  MMUAccessType access_type,
+                                  int mmu_idx, uintptr_t retaddr)
+{
+    CPUM68KState *env = cpu_env(cs);
+    bool read = access_type == MMU_DATA_LOAD;
+
+    cs->exception_index = EXCP_ADDRESS;
+    env->mmu.ar = addr;
+    env->fault_ssw = (read ? M68K_SSW_READ : 0) | M68K_FC_DATA;
+    cpu_restore_state(cs, retaddr);
+    m68000_data_fault(env, read, mmu_idx);
+    cpu_loop_exit(cs);
+}
+
 void m68k_cpu_transaction_failed(CPUState *cs, hwaddr physaddr, vaddr addr,
                                  unsigned size, MMUAccessType access_type,
                                  int mmu_idx, MemTxAttrs attrs,
@@ -565,6 +680,40 @@ raise_exception_format2(CPUM68KState *env, int tt, int ilen, uintptr_t raddr)
     cpu_loop_exit(cs);
 }
 
+/*
+ * Return the adjusted byte with decimal carry in bit 8. The sign
+ * transition during decimal correction determines the undefined V bit.
+ */
+uint32_t HELPER(m68000_bcd)(CPUM68KState *env, uint32_t dst, uint32_t src,
+                            uint32_t subtract)
+{
+    int extend = env->cc_x;
+    int low = (dst & 15) + (subtract ? -(int)(src & 15) : (int)(src & 15));
+    int binary = (int)dst + (subtract ? -(int)src : (int)src);
+    int adjusted;
+    bool carry;
+
+    if (subtract) {
+        binary -= extend;
+        adjusted = binary - (low < extend ? 6 : 0);
+        carry = adjusted < 0;
+        if (dst < src + carry) {
+            adjusted -= 0x60;
+        }
+        env->cc_v = (int8_t)(binary & ~adjusted);
+    } else {
+        binary += extend;
+        adjusted = binary + (low + extend > 9 ? 6 : 0);
+        carry = adjusted >= 0xa0;
+        if (carry) {
+            adjusted += 0x60;
+        }
+        env->cc_v = (int8_t)(adjusted & ~binary);
+    }
+    env->cc_n = (int8_t)adjusted;
+    return (adjusted & 255) | (carry << 8);
+}
+
 void HELPER(divuw)(CPUM68KState *env, int destr, uint32_t den, int ilen)
 {
     uint32_t num = env->dregs[destr];
@@ -580,6 +729,9 @@ void HELPER(divuw)(CPUM68KState *env, int destr, uint32_t den, int ilen)
 
     if (quot > 0xffff) {
         env->cc_v = -1;
+        if (m68k_is_68000(env)) {
+            env->cc_n = -1;
+        }
         /*
          * real 68040 keeps N and unset Z on overflow,
          * whereas documentation says "undefined"
@@ -603,11 +755,21 @@ void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den, int ilen)
     if (den == 0) {
         raise_exception_format2(env, EXCP_DIV0, ilen, GETPC());
     }
+    if (m68k_is_68000(env) && num == INT32_MIN && den == -1) {
+        /* The mathematical quotient exceeds even a signed host longword. */
+        env->cc_n = -1;
+        env->cc_v = -1;
+        env->cc_z = 1;
+        return;
+    }
     quot = num / den;
     rem = num % den;
 
     if (quot != (int16_t)quot) {
         env->cc_v = -1;
+        if (m68k_is_68000(env)) {
+            env->cc_n = -1;
+        }
         /* nothing else is modified */
         /*
          * real 68040 keeps N and unset Z on overflow,
@@ -1084,7 +1246,13 @@ void HELPER(chk)(CPUM68KState *env, int32_t val, int32_t ub, int ilen)
      *      if 0 > ub: set if val > ub and val < 0, cleared otherwise
      */
     env->cc_n = val;
-    env->cc_c = 0 <= ub ? val < 0 || val > ub : val > ub && val < 0;
+    if (m68k_is_68000(env)) {
+        env->cc_c = 0;
+        env->cc_v = 0;
+        env->cc_z = val;
+    } else {
+        env->cc_c = 0 <= ub ? val < 0 || val > ub : val > ub && val < 0;
+    }
 
     if (val < 0 || val > ub) {
         raise_exception_format2(env, EXCP_CHK, ilen, GETPC());

@@ -36,9 +36,6 @@ void cpu_loop(CPUM68KState *env)
         qemu_process_cpu_events(cs);
 
         switch(trapnr) {
-        case EXCP_ADDRESS:
-            force_sig_fault(TARGET_SIGBUS, TARGET_BUS_ADRALN, env->pc);
-            break;
         case EXCP_ILLEGAL:
         case EXCP_LINEA:
         case EXCP_LINEF:
@@ -87,6 +84,12 @@ void cpu_loop(CPUM68KState *env)
         case EXCP_ATOMIC:
             cpu_exec_step_atomic(cs);
             break;
+        case EXCP_ADDRESS:
+            if (m68k_is_68000(env)) {
+                force_sig_fault(TARGET_SIGBUS, TARGET_BUS_ADRALN, env->pc);
+                break;
+            }
+            /* fall through */
         default:
             EXCP_DUMP(env, "qemu: unhandled CPU exception 0x%x - aborting\n", trapnr);
             abort();

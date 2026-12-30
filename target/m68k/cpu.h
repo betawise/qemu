@@ -121,9 +121,10 @@ typedef struct CPUArchState {
     uint32_t macsr;
     uint32_t mac_mask;
 
-    /* MC68000 instruction responsible for a pending fetch fault. */
+    /* MC68000 address error frame. Data faults also use mmu.ar. */
     uint32_t fault_pc;
     uint16_t fault_ir;
+    uint16_t fault_ssw;
 
     /* MMU status.  */
     struct {
@@ -257,6 +258,16 @@ typedef enum {
 #define M68K_SSP    0
 #define M68K_USP    1
 #define M68K_ISP    2
+
+/* 68000 special status word and function code bits. */
+#define M68K_SSW_READ    0x10
+#define M68K_FC_SUPER    0x04
+#define M68K_FC_PROGRAM  0x02
+#define M68K_FC_DATA     0x01
+
+/* Byte offsets from the opcode, packed above it in unwind word 2. */
+#define M68K_LOAD_PC_SHIFT  16
+#define M68K_STORE_PC_SHIFT 24
 
 /* bits for 68040 special status word */
 #define M68K_CP_040  0x8000
@@ -602,6 +613,9 @@ bool m68k_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr);
 #ifndef CONFIG_USER_ONLY
+G_NORETURN void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                             MMUAccessType access_type,
+                                             int mmu_idx, uintptr_t retaddr);
 void m68k_cpu_transaction_failed(CPUState *cs, hwaddr physaddr, vaddr addr,
                                  unsigned size, MMUAccessType access_type,
                                  int mmu_idx, MemTxAttrs attrs,

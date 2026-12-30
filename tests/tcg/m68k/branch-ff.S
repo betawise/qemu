@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * On the 68000 and 68010, 0xff is a byte displacement of -1.
+ * On the 68000, 0xff is a byte displacement of -1.
  * Keep the branch untaken: its target would be odd.  If the decoder
  * consumes a long displacement, it skips the moveq and exits with 1.
  */
