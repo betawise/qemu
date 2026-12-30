@@ -36,6 +36,9 @@ void cpu_loop(CPUM68KState *env)
         qemu_process_cpu_events(cs);
 
         switch(trapnr) {
+        case EXCP_ADDRESS:
+            force_sig_fault(TARGET_SIGBUS, TARGET_BUS_ADRALN, env->pc);
+            break;
         case EXCP_ILLEGAL:
         case EXCP_LINEA:
         case EXCP_LINEF:

@@ -6048,7 +6048,16 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     CPUM68KState *env = cpu_env(cpu);
-    uint16_t insn = read_im16(env, dc);
+    uint16_t insn;
+
+    if ((dc->pc & 1) && m68k_feature(env, M68K_FEATURE_M68K)) {
+        gen_addr_fault(dc);
+        /* Give the TB a nonzero size without crossing a page boundary. */
+        dc->base.pc_next++;
+        return;
+    }
+
+    insn = read_im16(env, dc);
 
     opcode_table[insn](env, dc, insn);
     do_writebacks(dc);
