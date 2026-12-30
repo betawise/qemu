@@ -2586,10 +2586,20 @@ DISAS_INSN(move)
         abort();
     }
     SRC_EA(env, src, opsize, 1, NULL);
+    op = (insn >> 6) & 7;
     if (m68k_is_68000(env)) {
+#ifndef CONFIG_USER_ONLY
+        /*
+         * An MMIO destination may cause a replay of the entire MOVE.
+         * End the block here if the source has already updated an An,
+         * otherwise the replay would update that register twice.
+         */
+        if (s->writeback_mask && op >= 2) {
+            translator_io_start(&s->base);
+        }
+#endif
         do_writebacks(s);
     }
-    op = (insn >> 6) & 7;
     if (op == 1) {
         /* movea */
         /* The value will already have been sign extended.  */
