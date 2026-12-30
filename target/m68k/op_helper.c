@@ -251,6 +251,26 @@ static inline void do_stack_frame(CPUM68KState *env, uint32_t *sp,
     cpu_stw_be_mmuidx_ra(env, *sp, sr, MMU_KERNEL_IDX, 0);
 }
 
+/* MC68000UM, Figure 6-7, bus and address error stack frame. */
+static void m68000_address_frame(CPUM68KState *env, uint32_t *sp, uint16_t sr)
+{
+    uint16_t ir = env->fault_ir;
+    uint16_t ssw;
+
+    /*
+     * The unused high bits of the special status word reflect the IR.
+     * Instruction read, with the program function code of the old mode.
+     */
+    ssw = (ir & 0xffe0) | 0x10 | ((sr & SR_S) ? 6 : 2);
+    do_stack_frame(env, sp, 0, sr, 0, ir ? env->fault_pc : env->pc);
+    *sp -= 2;
+    cpu_stw_be_mmuidx_ra(env, *sp, ir, MMU_KERNEL_IDX, 0);
+    *sp -= 4;
+    cpu_stl_be_mmuidx_ra(env, *sp, env->pc, MMU_KERNEL_IDX, 0);
+    *sp -= 2;
+    cpu_stw_be_mmuidx_ra(env, *sp, ssw, MMU_KERNEL_IDX, 0);
+}
+
 static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
 {
     CPUState *cs = env_cpu(env);
@@ -365,7 +385,11 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
         break;
 
     case EXCP_ADDRESS:
-        do_stack_frame(env, &sp, 2, oldsr, 0, env->pc);
+        if (m68k_is_68000(env)) {
+            m68000_address_frame(env, &sp, oldsr);
+        } else {
+            do_stack_frame(env, &sp, 2, oldsr, 0, env->pc);
+        }
         break;
 
     case EXCP_CHK:
@@ -396,6 +420,7 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
     }
 
     env->aregs[7] = sp;
+    env->fault_ir = 0;
     /* Jump to vector.  */
     env->pc = cpu_ldl_be_mmuidx_ra(env, env->vbr + vector, MMU_KERNEL_IDX, 0);
 

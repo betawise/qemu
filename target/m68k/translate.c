@@ -103,6 +103,7 @@ typedef struct DisasContext {
     CPUM68KState *env;
     target_ulong pc;
     target_ulong pc_prev;
+    uint16_t insn;
     CCOp cc_op; /* Current CC operation */
     int cc_op_synced;
     TCGv_i64 mactmp;
@@ -242,10 +243,32 @@ static void gen_jmp_im(DisasContext *s, uint32_t dest)
     s->base.is_jmp = DISAS_JUMP;
 }
 
+/*
+ * An odd target faults in the next TB. Save the instruction word now:
+ * reading guest memory again could have side effects or see new data.
+ */
+static void gen_save_fault_insn(DisasContext *s, uint32_t pc)
+{
+#ifndef CONFIG_USER_ONLY
+    if (m68k_is_68000(s->env)) {
+        tcg_gen_st16_i32(tcg_constant_i32(s->insn), tcg_env,
+                         offsetof(CPUM68KState, fault_ir));
+        tcg_gen_st_i32(tcg_constant_i32(pc), tcg_env,
+                       offsetof(CPUM68KState, fault_pc));
+    }
+#endif
+}
+
 /* Generate a jump to the address in qreg DEST.  */
 static void gen_jmp(DisasContext *s, TCGv dest)
 {
     update_cc_op(s);
+    /* Absolute JSR has consumed all extension words on a fetch fault. */
+    if (s->insn == 0x4eb8 || s->insn == 0x4eb9) {
+        gen_save_fault_insn(s, s->pc);
+    } else {
+        gen_save_fault_insn(s, s->base.pc_next + 2);
+    }
     tcg_gen_mov_i32(QREG_PC, dest);
     s->base.is_jmp = DISAS_JUMP;
 }
@@ -282,6 +305,10 @@ static void gen_exception(DisasContext *s, uint32_t dest, int nr)
 
 static inline void gen_addr_fault(DisasContext *s)
 {
+    if (!(s->base.pc_next & 1)) {
+        /* An invalid addressing mode in the current instruction. */
+        gen_save_fault_insn(s, s->base.pc_next + 2);
+    }
     gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
 }
 
@@ -1379,6 +1406,10 @@ static void gen_exit_tb(DisasContext *s)
 static void gen_jmp_tb(DisasContext *s, int n, target_ulong dest,
                        target_ulong src)
 {
+    if (dest & 1) {
+        /* BSR has advanced to the target before the fetch fails. */
+        gen_save_fault_insn(s, (s->insn >> 8) == 0x61 ? dest : src + 2);
+    }
     if (unlikely(s->ss_active)) {
         update_cc_op(s);
         tcg_gen_movi_i32(QREG_PC, dest);
@@ -2910,7 +2941,16 @@ DISAS_INSN(jump)
         return;
     }
     if ((insn & 0x40) == 0) {
-        /* jsr */
+        /* The 68000 checks the JSR target before pushing the return PC. */
+        if (m68k_is_68000(env)) {
+            TCGLabel *odd = gen_new_label();
+
+            gen_jmp(s, tmp);
+            tcg_gen_brcondi_i32(TCG_COND_TSTNE, QREG_PC, 1, odd);
+            gen_push(s, tcg_constant_i32(s->pc));
+            gen_set_label(odd);
+            return;
+        }
         gen_push(s, tcg_constant_i32(s->pc));
     }
     gen_jmp(s, tmp);
@@ -4532,6 +4572,7 @@ DISAS_INSN(rte)
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
+    gen_save_fault_insn(s, s->base.pc_next + 2);
     gen_exception(s, s->base.pc_next, EXCP_RTE);
 }
 
@@ -6058,6 +6099,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     insn = read_im16(env, dc);
+    dc->insn = insn;
 
     opcode_table[insn](env, dc, insn);
     do_writebacks(dc);

@@ -121,6 +121,10 @@ typedef struct CPUArchState {
     uint32_t macsr;
     uint32_t mac_mask;
 
+    /* MC68000 instruction responsible for a pending fetch fault. */
+    uint32_t fault_pc;
+    uint16_t fault_ir;
+
     /* MMU status.  */
     struct {
         /*
@@ -564,6 +568,12 @@ enum m68k_features {
 static inline bool m68k_feature(CPUM68KState *env, int feature)
 {
     return (env->features & BIT_ULL(feature)) != 0;
+}
+
+static inline bool m68k_is_68000(CPUM68KState *env)
+{
+    return m68k_feature(env, M68K_FEATURE_M68K) &&
+           !m68k_feature(env, M68K_FEATURE_EXCEPTION_FORMAT_VEC);
 }
 
 void register_m68k_insns (CPUM68KState *env);

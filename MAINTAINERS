@@ -308,6 +308,7 @@ F: disas/m68k.c
 F: gdbstub/gdb-xml/cf*.xml
 F: gdbstub/gdb-xml/m68k*.xml
 F: tests/functional/m68k/meson.build
+F: tests/functional/m68k/test_address_error.py
 F: tests/tcg/m68k/
 
 MicroBlaze TCG CPUs

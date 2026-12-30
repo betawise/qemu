@@ -636,6 +636,26 @@ const VMStateDescription vmstate_68040_spregs = {
     }
 };
 
+/* Migration can stop between a control transfer and the odd fetch. */
+static bool cpu_68000_fetch_needed(void *opaque)
+{
+    M68kCPU *cpu = opaque;
+
+    return m68k_is_68000(&cpu->env) && (cpu->env.pc & 1);
+}
+
+static const VMStateDescription vmstate_68000_fetch = {
+    .name = "cpu/68000_fetch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpu_68000_fetch_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.fault_pc, M68kCPU),
+        VMSTATE_UINT16(env.fault_ir, M68kCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_m68k_cpu = {
     .name = "cpu",
     .version_id = 1,
@@ -660,6 +680,7 @@ static const VMStateDescription vmstate_m68k_cpu = {
     .subsections = (const VMStateDescription * const []) {
         &vmmstate_fpu,
         &vmstate_cf_spregs,
+        &vmstate_68000_fetch,
         &vmstate_68040_mmu,
         &vmstate_68040_spregs,
         NULL
