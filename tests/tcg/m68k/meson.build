@@ -3,8 +3,19 @@ tests = []
 tests += tcg_tests['multiarch-linux-user']['tests']
 
 tests += {
+  'branch-ff.S': {
+    'cflags': ['-nostdlib', '-m68000'],
+    'qemu_args': ['-cpu', 'm68000'],
+  },
   'denormal.c': {},
   'trap.c': {},
+}
+
+tests += {
+  'branch-ff.S': {
+    'test_name': 'branch-ff-m68010',
+    'qemu_args': ['-cpu', 'm68010'],
+  },
 }
 
 if 'qemu-m68k' in emulators

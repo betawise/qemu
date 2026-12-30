@@ -2975,7 +2975,8 @@ DISAS_INSN(branch)
     offset = (int8_t)insn;
     if (offset == 0) {
         offset = (int16_t)read_im16(env, s);
-    } else if (offset == -1) {
+    } else if (offset == -1 && (m68k_feature(env, M68K_FEATURE_BCCL) ||
+                                m68k_feature(env, M68K_FEATURE_CF_ISA_A))) {
         offset = read_im32(env, s);
     }
     if (op == 1) {
@@ -5897,12 +5898,11 @@ void register_m68k_insns (CPUM68KState *env)
 
     /* Branch instructions.  */
     BASE(branch,    6000, f000);
-    /* Disable long branch instructions, then add back the ones we want.  */
-    BASE(undef,     60ff, f0ff); /* All long branches.  */
+    /* Only ColdFire reserves unsupported long branch encodings. */
+    INSN(undef,     60ff, f0ff, CF_ISA_A);
     INSN(branch,    60ff, f0ff, CF_ISA_B);
     INSN(undef,     60ff, ffff, CF_ISA_B); /* bra.l */
     INSN(branch,    60ff, ffff, BRAL);
-    INSN(branch,    60ff, f0ff, BCCL);
 
     BASE(moveq,     7000, f100);
     INSN(mvzs,      7100, f100, CF_ISA_B);
